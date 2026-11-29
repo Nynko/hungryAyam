@@ -134,28 +134,9 @@ impl OvhSmsClient {
             sender_for_response: self.sender.is_none(),
         })?;
 
-        let url = format!("{}/sms/{}/jobs", self.endpoint, self.service_name);
-        let ts = self.ovh_timestamp().await?;
-        let signature = sign(&self.application_secret, &self.consumer_key, "POST", &url, &body, ts);
-
-        let res = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("X-Ovh-Application", &self.application_key)
-            .header("X-Ovh-Consumer", &self.consumer_key)
-            .header("X-Ovh-Timestamp", ts.to_string())
-            .header("X-Ovh-Signature", signature)
-            .body(body)
-            .send()
-            .await
-            .context("OVH request failed")?;
-
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("OVH API returned {status}: {text}"));
-        }
+        let text = self
+            .call(reqwest::Method::POST, &format!("/sms/{}/jobs", self.service_name), Some(body))
+            .await?;
         let job: SmsJobResponse =
             serde_json::from_str(&text).with_context(|| format!("unexpected OVH response: {text}"))?;
         if job.valid_receivers.is_empty() {
@@ -167,6 +148,64 @@ impl OvhSmsClient {
         );
         Ok(job)
     }
+
+    /// IDs of SMS received on the OVH account (replies to messages sent with
+    /// `senderForResponse`) since `since`.
+    pub async fn list_incoming(&self, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<i64>> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let path = format!(
+            "/sms/{}/incoming?creationDatetime.from={}",
+            self.service_name,
+            url::form_urlencoded::byte_serialize(since.as_bytes()).collect::<String>()
+        );
+        let text = self.call(reqwest::Method::GET, &path, None).await?;
+        serde_json::from_str(&text).with_context(|| format!("unexpected OVH response: {text}"))
+    }
+
+    /// One received SMS.
+    pub async fn get_incoming(&self, id: i64) -> Result<IncomingSms> {
+        let text = self
+            .call(reqwest::Method::GET, &format!("/sms/{}/incoming/{id}", self.service_name), None)
+            .await?;
+        serde_json::from_str(&text).with_context(|| format!("unexpected OVH response: {text}"))
+    }
+
+    /// Signed call to the OVH API. `path` is relative to the endpoint and may
+    /// include a query string. Returns the response body.
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<String>) -> Result<String> {
+        let url = format!("{}{path}", self.endpoint);
+        let body = body.unwrap_or_default();
+        let ts = self.ovh_timestamp().await?;
+        let signature = sign(&self.application_secret, &self.consumer_key, method.as_str(), &url, &body, ts);
+
+        let mut req = self
+            .http
+            .request(method, &url)
+            .header("X-Ovh-Application", &self.application_key)
+            .header("X-Ovh-Consumer", &self.consumer_key)
+            .header("X-Ovh-Timestamp", ts.to_string())
+            .header("X-Ovh-Signature", signature);
+        if !body.is_empty() {
+            req = req.header("Content-Type", "application/json").body(body);
+        }
+        let res = req.send().await.context("OVH request failed")?;
+
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("OVH API returned {status}: {text}"));
+        }
+        Ok(text)
+    }
+}
+
+/// An SMS received on the OVH account.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingSms {
+    pub id: i64,
+    pub sender: String,
+    pub message: String,
 }
 
 /// OVH request signature: `"$1$" + sha1_hex(AS+CK+METHOD+URL+BODY+TS joined by '+')`.

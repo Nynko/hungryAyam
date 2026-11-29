@@ -162,6 +162,15 @@ async fn fallback_sends_when_received_but_not_confirmed(pool: PgPool) {
     assert_eq!(event(&pool, &sig).await, (true, 1, None));
     assert_eq!(session_status(&pool, session_id).await, OrderSessionStatus::SmsSent.as_i16());
 
+    // The SMS shows up in the session chat
+    let chat: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT direction, body, via FROM session_messages WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(chat, vec![("outgoing".into(), "Commande pour 12:15".into(), "ovh".into())]);
+
     // Second run is a no-op
     run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
     assert_eq!(mock.requests.lock().unwrap().len(), 1);

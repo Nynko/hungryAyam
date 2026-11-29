@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT ne.session_id as \"session_id!\", ne.phone\n        FROM notification_events ne\n        JOIN order_sessions os ON os.id = ne.session_id\n        WHERE ne.email_sent_at > NOW() - make_interval(hours => $1)\n          AND os.status <> $2\n        ORDER BY ne.email_sent_at DESC\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "session_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "phone",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "080d874bb76d3730d02a242cc5d034f277581adb2e2dbff62f078a970c892243"
+}

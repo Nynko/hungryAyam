@@ -14,6 +14,7 @@ import type { OrderSessionStatus } from "@bindings/OrderSessionStatus";
 import { Card } from "@/components/Card";
 import { isImageSrc } from "@/lib/imageUrl";
 import ActiveSessionBanner from "@/components/ActiveSessionBanner";
+import SessionChat from "@/components/SessionChat";
 import { isAuthenticated, isAdmin } from "@/stores/authStore";
 import {
   fetchSessionsForRestaurant,
@@ -313,6 +314,15 @@ function ActiveSessionCard(props: {
           smsEnabled={props.restaurant.sms_enabled}
           onSessionChanged={props.onChanged}
         />
+
+        {/* Chat with the restaurant (order SMS + replies), once the order was sent */}
+        <Show when={props.restaurant.sms_enabled && props.session.status !== "Open"}>
+          <SessionChat
+            sessionId={props.session.id}
+            restaurantName={props.restaurant.name}
+            restaurantPhone={props.restaurant.phone_number}
+          />
+        </Show>
 
         {/* Toggle to see orders */}
         <Show when={orderCount() > 0}>

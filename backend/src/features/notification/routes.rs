@@ -118,7 +118,7 @@ async fn confirm_sms(
     // Look up the event
     let event = sqlx::query!(
         r#"
-        SELECT session_id, email_received_at, sms_sent_at
+        SELECT session_id, email_received_at, sms_sent_at, message, time_str, orders
         FROM notification_events
         WHERE sig = $1
         "#,
@@ -154,6 +154,23 @@ async fn confirm_sms(
     {
         warn!("confirm-sms: failed to set sms_sent_at: {e}");
         return Json(ApiResponse::error("Database error".to_string()));
+    }
+
+    // Show the SMS in the session chat
+    let body = event.message.clone().unwrap_or_else(|| {
+        crate::features::notification::render_sms_message(None, &event.time_str, &event.orders)
+    });
+    if let Err(e) = crate::features::chat::record_message(
+        &state.db,
+        event.session_id,
+        crate::features::chat::MessageDirection::Outgoing,
+        &body,
+        "shortcut",
+        None,
+    )
+    .await
+    {
+        warn!("confirm-sms: failed to record chat message: {e}");
     }
 
     // Transition Closed or Requested → SmsSent

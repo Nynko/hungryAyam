@@ -60,6 +60,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(admin_auth_routes())
         .merge(notification_routes())
+        .merge(crate::features::chat::routes::chat_routes())
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024));
 
     // Axum's own DefaultBodyLimit (2 MB) applies independently of the

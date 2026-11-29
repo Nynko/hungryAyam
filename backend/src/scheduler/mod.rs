@@ -22,6 +22,8 @@
 //!    from `Open` to `Closed`.
 //! 3. **SMS fallback** — When the iPhone Shortcut did not confirm the SMS in
 //!    time, send it through the OVH SMS API instead.
+//! 4. **OVH replies** — While an SMS sent through OVH may still get an answer,
+//!    poll the OVH account for received SMS and add them to the session chat.
 
 use chrono::{NaiveDate, Utc};
 use sqlx::PgPool;
@@ -53,6 +55,8 @@ const FALLBACK_MAX_ATTEMPTS: i32 = 3;
 /// Never send a fallback SMS for a notification older than this (e.g. after
 /// downtime) — the order would be stale.
 const FALLBACK_MAX_AGE_SECS: i64 = 60 * 60;
+/// Interval between two checks of SMS received on the OVH account.
+const OVH_POLL_SECS: u64 = 60;
 
 /// Resolve a system user for `updated_by` fields on scheduler-initiated writes.
 /// Picks the first user in the database (typically the initial admin).
@@ -90,7 +94,23 @@ pub fn spawn_scheduler(
         };
         info!("Scheduler using system user: {}", system_user);
 
+        let mut last_ovh_poll: Option<Instant> = None;
+
         loop {
+            // 0. Poll OVH for replies (rate-limited, only while one is expected)
+            let poll_ovh = match &sms_client {
+                Some(_) => crate::features::chat::ovh_reply_expected(&pool).await.unwrap_or(false),
+                None => false,
+            };
+            if let (true, Some(client)) = (poll_ovh, &sms_client) {
+                if last_ovh_poll.map_or(true, |t| t.elapsed().as_secs() >= OVH_POLL_SECS) {
+                    last_ovh_poll = Some(Instant::now());
+                    if let Err(e) = crate::features::chat::poll_ovh_incoming(&pool, client).await {
+                        error!("Scheduler: OVH replies check failed: {e:#}");
+                    }
+                }
+            }
+
             // 1. Run any tasks that are currently due
             let (reset_result, close_result, finish_result, fallback_result) = tokio::join!(
                 run_menu_auto_reset(&pool, system_user),
@@ -114,6 +134,8 @@ pub fn spawn_scheduler(
 
             // 2. Compute how long to sleep until the next event
             let sleep_duration = match compute_next_wake(&pool).await {
+                // Wake up in time for the next OVH replies check
+                Ok(d) if poll_ovh => d.min(std::time::Duration::from_secs(OVH_POLL_SECS)),
                 Ok(d) => d,
                 Err(e) => {
                     error!("Scheduler: failed to compute next wake time: {e:#}");
@@ -688,6 +710,19 @@ pub(crate) async fn run_sms_fallback(
                 )
                 .execute(pool)
                 .await?;
+
+                if let Err(e) = crate::features::chat::record_message(
+                    pool,
+                    row.session_id,
+                    crate::features::chat::MessageDirection::Outgoing,
+                    &msg,
+                    "ovh",
+                    None,
+                )
+                .await
+                {
+                    warn!("Scheduler: failed to record chat message: {e}");
+                }
 
                 // Transition Closed or Requested → SmsSent
                 sqlx::query!(

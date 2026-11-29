@@ -81,6 +81,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    let incoming_sms_token = std::env::var("INCOMING_SMS_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    if incoming_sms_token.is_none() {
+        tracing::warn!("INCOMING_SMS_TOKEN not set — restaurant replies from the iPhone automation disabled");
+    }
     let sms_client = OvhSmsClient::from_env();
     if sms_client.is_some() {
         info!("OVH SMS fallback configured");
@@ -135,7 +139,8 @@ async fn main() -> anyhow::Result<()> {
     let scheduler_email = email_service.clone();
     let scheduler_secret = notification_secret.clone();
     let scheduler_sms = sms_client.clone();
-    let state = build_state(setup_completed, db.clone(), scheduler_notify.clone(), upload_dir, email_service, base_url, notification_secret, sms_client);
+    let state = build_state(setup_completed, db.clone(), scheduler_notify.clone(), upload_dir, email_service, base_url, notification_secret, sms_client)
+        .with_incoming_sms_token(incoming_sms_token);
 
     // --------------------------------------------------
     // Background scheduler (menu auto-reset, session auto-close)

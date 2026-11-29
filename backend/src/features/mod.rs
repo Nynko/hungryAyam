@@ -10,3 +10,4 @@ pub mod upload;
 pub mod menu_scan;
 pub mod email;
 pub mod notification;pub mod sms;
+pub mod chat;

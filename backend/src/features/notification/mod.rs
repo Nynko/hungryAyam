@@ -62,7 +62,7 @@ pub fn format_pickup_time(t: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -
     t.with_timezone(&tz).format("%H:%M").to_string()
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

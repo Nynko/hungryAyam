@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT r.sms_phone_number\n        FROM order_sessions os\n        JOIN restaurants r ON r.id = os.restaurant_id\n        WHERE os.id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sms_phone_number",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "6ef53f3872b28eea4db15514b9351a01c8b2975373ae348a879b18596f3387d3"
+}

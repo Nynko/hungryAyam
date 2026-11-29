@@ -80,6 +80,17 @@ pub struct AppState {
     /// OVH SMS client used as fallback when the Shortcut doesn't confirm.
     /// `None` if the `OVH_*` variables are not set.
     pub sms_client: Option<OvhSmsClient>,
+    /// Bearer token the iPhone automation uses to post restaurant replies to
+    /// `/api/incoming-sms`. Separate from `notification_secret`, which never
+    /// leaves the server. `None` disables the endpoint.
+    pub incoming_sms_token: Option<String>,
+}
+
+impl AppState {
+    pub fn with_incoming_sms_token(mut self, token: Option<String>) -> Self {
+        self.incoming_sms_token = token;
+        self
+    }
 }
 
 pub fn build_state(
@@ -138,5 +149,6 @@ pub fn build_state(
         base_url,
         notification_secret,
         sms_client,
+        incoming_sms_token: None,
     }
 }

@@ -422,7 +422,7 @@ export default function RestaurantSettingsPanel(props: RestaurantSettingsPanelPr
                       <textarea
                         class="textarea"
                         rows={4}
-                        placeholder={`Bonjour, est-il possible de commander à emporter pour {PickupTime} ? Ce serait:\n{Orders}\nMerci !`}
+                        placeholder={`Bonjour, est-il possible de commander à emporter pour {PickupTime} ? Ce serait :\n{Orders}\nMerci !`}
                         value={restaurantSmsTemplate()}
                         onInput={(e) => setRestaurantSmsTemplate(e.currentTarget.value)}
                         disabled={restaurantSaving()}
@@ -431,7 +431,7 @@ export default function RestaurantSettingsPanel(props: RestaurantSettingsPanelPr
                     <p class="help">
                       Sent to this restaurant when a session closes. <code>{"{PickupTime}"}</code> and{" "}
                       <code>{"{Orders}"}</code> are replaced with the pickup time and the order list.
-                      Leave empty for the default plain format.
+                      Leave empty to use the message shown in the box.
                     </p>
                   </div>
                 </div>

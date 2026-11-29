@@ -47,15 +47,19 @@ pub fn verify(
 /// - `{PickupTime}` → the pickup time string (e.g. "12:15")
 /// - `{Orders}` → the orders summary (e.g. "2 Ayam Goreng\n1 Nasi")
 ///
-/// Falls back to a plain text format when `template` is `None`.
+/// Uses [`DEFAULT_SMS_TEMPLATE`] when `template` is `None`.
 pub fn render_sms_message(template: Option<&str>, pickup_time: &str, orders: &str) -> String {
-    match template {
-        Some(t) => t
-            .replace("{PickupTime}", pickup_time)
-            .replace("{Orders}", orders),
-        None => format!("TIME:{pickup_time}\nORDERS:\n{orders}"),
-    }
+    template
+        .unwrap_or(DEFAULT_SMS_TEMPLATE)
+        .replace("{PickupTime}", pickup_time)
+        .replace("{Orders}", orders)
 }
+
+/// Message used when a restaurant has no SMS message of its own.
+/// Kept in sync with the placeholder of the SMS message field in the
+/// restaurant settings (frontend).
+pub const DEFAULT_SMS_TEMPLATE: &str =
+    "Bonjour, est-il possible de commander à emporter pour {PickupTime} ? Ce serait :\n{Orders}\nMerci !";
 
 /// Format a pickup time as `HH:MM` in the restaurant's timezone.
 pub fn format_pickup_time(t: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> String {
@@ -184,5 +188,14 @@ mod tests {
         assert_eq!(format_pickup_time(summer, chrono_tz::Europe::Paris), "12:15");
         assert_eq!(format_pickup_time(winter, chrono_tz::Asia::Singapore), "19:00");
         assert_eq!(format_pickup_time(winter, chrono_tz::UTC), "11:00");
+    }
+
+    #[test]
+    fn sms_message_falls_back_to_default_template() {
+        assert_eq!(
+            render_sms_message(None, "12:15", "2x Ayam Goreng"),
+            "Bonjour, est-il possible de commander à emporter pour 12:15 ? Ce serait :\n2x Ayam Goreng\nMerci !"
+        );
+        assert_eq!(render_sms_message(Some("Pour {PickupTime}: {Orders}"), "12:15", "1x Nasi"), "Pour 12:15: 1x Nasi");
     }
 }

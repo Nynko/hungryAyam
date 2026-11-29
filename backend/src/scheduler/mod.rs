@@ -683,7 +683,7 @@ pub(crate) async fn run_sms_fallback(
             row.session_id
         );
 
-        // Old rows (before `message` existed) fall back to the default format
+        // Old rows (before `message` existed) fall back to the default message
         let msg = row.message.unwrap_or_else(|| {
             crate::features::notification::render_sms_message(None, &row.time_str, &row.orders)
         });

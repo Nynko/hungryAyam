@@ -29,7 +29,7 @@ pub fn restaurant_routes() -> Router<AppState> {
 #[derive(Serialize, Deserialize)]
 pub struct SmsSettings {
     pub sms_phone_number: Option<String>,
-    /// Message with `{PickupTime}` and `{Orders}` placeholders. `None` → default format.
+    /// Message with `{PickupTime}` and `{Orders}` placeholders. `None` → default message.
     pub sms_message_template: Option<String>,
 }
 

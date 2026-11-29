@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{delete, get, post},
     Router,
@@ -20,6 +20,7 @@ use crate::{
             OrderSessionStatusResponse, OrderSummary, SessionOrderSummary,
             UpdateOrderSessionRequest, UpdateOrderSettingsRequest,
         },
+        repository::SessionJoin,
         service::aggregate_session_summary,
     },
     state::AppState,
@@ -90,16 +91,40 @@ pub fn order_routes() -> Router<AppState> {
 // ==================== ORDER SESSION HANDLERS ====================
 
 /// Create a new order session (requires authenticated user)
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateSessionParams {
+    /// When true, return the restaurant's open session instead of creating a
+    /// new one if exactly one is already open (200 OK instead of 201 Created).
+    /// Fails if several are open.
+    #[serde(default)]
+    pub join_existing: bool,
+}
+
 pub async fn create_session(
     AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
+    Query(params): Query<CreateSessionParams>,
     ApiJson(request): ApiJson<CreateOrderSessionRequest>,
 ) -> Result<(StatusCode, ApiJson<ApiResponse<OrderSession>>), ApiError> {
-    let session = app_state
+    if !params.join_existing {
+        let session = app_state
+            .order_service
+            .create_session(request, user.id)
+            .await?;
+        return Ok((StatusCode::CREATED, ApiJson(ApiResponse::success(session))));
+    }
+
+    match app_state
         .order_service
-        .create_session(request, user.id)
-        .await?;
-    Ok((StatusCode::CREATED, ApiJson(ApiResponse::success(session))))
+        .create_or_join_session(request, user.id)
+        .await?
+    {
+        SessionJoin::Created(session) => Ok((StatusCode::CREATED, ApiJson(ApiResponse::success(session)))),
+        SessionJoin::Joined(session) => Ok((StatusCode::OK, ApiJson(ApiResponse::success(session)))),
+        SessionJoin::Ambiguous => Err(ApiError::BadRequest(
+            "Several pickup times are now available. Please choose one.".to_string(),
+        )),
+    }
 }
 
 /// Get an order session by ID (with orders and items)

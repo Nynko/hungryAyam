@@ -16,6 +16,7 @@ import {
   orderError,
   clearOrderError,
   createSession,
+  createOrJoinSession,
   sessionLoading,
   fetchOrderSettings,
   type CartItem,
@@ -205,14 +206,17 @@ export default function CartPanel(props: CartPanelProps) {
     }
 
     // If no session exists, create one from the frontend with the correct local times
-    // (avoids the backend interpreting NaiveTime as UTC).
+    // (avoids the backend interpreting NaiveTime as UTC). If someone else created
+    // one since this page loaded, the backend returns it instead, so everyone ends
+    // up in the same pickup slot.
     let sessionId = selectedSessionId();
+    let joinedNotice = "";
     if (props.openSessions.length === 0 && !sessionId) {
       const endStr = newSlotEnd();
       const pickupStr = newSlotPickup();
       const now = new Date();
       setCreatingSession(true);
-      const session = await createSession({
+      const result = await createOrJoinSession({
         restaurant_id: props.restaurantId,
         start_date: now.toISOString(),
         end_date: endStr ? new Date(endStr).toISOString() : new Date(now.getTime() + 2 * 60 * 60 * 1000).toISOString(),
@@ -220,9 +224,12 @@ export default function CartPanel(props: CartPanelProps) {
         allow_late: false,
       });
       setCreatingSession(false);
-      if (!session) return;
-      sessionId = session.id;
       props.onOrderPlaced?.(); // refresh sessions in parent
+      if (!result) return;
+      sessionId = result.session.id;
+      if (result.joined) {
+        joinedNotice = ` Someone already created a pickup slot (${sessionLabel(result.session)}), so your order was added to it.`;
+      }
     }
     let totalPlaced = 0;
     let lastTotalCents = 0;
@@ -286,7 +293,7 @@ export default function CartPanel(props: CartPanelProps) {
 
     if (totalPlaced > 0) {
       setSuccessMessage(
-        `Order placed! Total: €${formatPrice(lastTotalCents)} (${totalPlaced} item${totalPlaced !== 1 ? "s" : ""})`,
+        `Order placed! Total: €${formatPrice(lastTotalCents)} (${totalPlaced} item${totalPlaced !== 1 ? "s" : ""}).${joinedNotice}`,
       );
       props.onOrderPlaced?.();
     }

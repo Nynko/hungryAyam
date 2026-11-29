@@ -309,6 +309,43 @@ async function fetchSession(sessionId: string): Promise<OrderSession | null> {
 /**
  * Create a new order session.
  */
+/**
+ * Create a session unless one is already open for the restaurant, in which
+ * case the existing one is returned with `joined: true`. Used when ordering
+ * without having seen any pickup slot, so that two people ordering at the
+ * same time end up in the same slot. Fails if several slots are open.
+ */
+async function createOrJoinSession(
+  request: CreateOrderSession,
+): Promise<{ session: OrderSession; joined: boolean } | null> {
+  try {
+    setSessionLoading(true);
+    setOrderError(null);
+
+    const res = await fetch("/api/order-sessions?join_existing=true", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+
+    const json: ApiResponse<OrderSession> = await res.json();
+    if (!res.ok || !json.success || json.data == null) {
+      throw new Error(json.error ?? `Create session failed (${res.status})`);
+    }
+
+    return { session: json.data, joined: res.status === 200 };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    setOrderError(msg);
+    console.error("[orderStore] createOrJoinSession failed:", msg);
+    return null;
+  } finally {
+    // Refresh open sessions cache either way: someone else may have created one
+    await fetchOpenSessions(request.restaurant_id);
+    setSessionLoading(false);
+  }
+}
+
 async function createSession(
   request: CreateOrderSession,
 ): Promise<OrderSession | null> {
@@ -877,6 +914,7 @@ export {
   fetchSessionsForRestaurant,
   fetchSession,
   createSession,
+  createOrJoinSession,
   updateSession,
   cancelSession,
   closeSession,

@@ -74,6 +74,89 @@ impl OrderRepository {
         Ok(self.session_row_to_domain(row, vec![]))
     }
 
+    /// Atomically return the restaurant's open session, or create one if none
+    /// is open.
+    ///
+    /// A per-restaurant advisory lock serialises concurrent callers, so two
+    /// people ordering at the same time can't both create a session.
+    /// Returns `Joined` with the existing session if exactly one is open,
+    /// `Created` if none was open, `Ambiguous` if several are open.
+    pub async fn create_session_unless_open(
+        &self,
+        request: CreateOrderSession,
+        user_id: Uuid,
+    ) -> Result<SessionJoin> {
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query!(
+            "SELECT pg_advisory_xact_lock(hashtext('order_session:' || $1::text))",
+            request.restaurant_id.to_string(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        let open_ids: Vec<Uuid> = sqlx::query_scalar!(
+            r#"
+            SELECT id FROM order_sessions
+            WHERE restaurant_id = $1 AND status = $2
+            ORDER BY end_date ASC
+            "#,
+            request.restaurant_id,
+            OrderSessionStatus::Open.as_i16(),
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        match open_ids.as_slice() {
+            [] => {}
+            [id] => {
+                tx.commit().await?;
+                let session = self
+                    .get_session_by_id(*id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("open session {id} disappeared"))?;
+                return Ok(SessionJoin::Joined(session));
+            }
+            _ => {
+                tx.commit().await?;
+                return Ok(SessionJoin::Ambiguous);
+            }
+        }
+
+        let row = sqlx::query_as!(
+            OrderSessionRow,
+            r#"
+            INSERT INTO order_sessions (restaurant_id, start_date, end_date, pickup_time, allow_late, status, created_by, updated_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING
+                id,
+                restaurant_id,
+                start_date,
+                end_date,
+                pickup_time,
+                allow_late,
+                status as "status: OrderSessionStatus",
+                created_at,
+                created_by,
+                updated_at,
+                updated_by
+            "#,
+            request.restaurant_id,
+            request.start_date,
+            request.end_date,
+            request.pickup_time,
+            request.allow_late,
+            OrderSessionStatus::Open.as_i16(),
+            user_id,
+            user_id,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(SessionJoin::Created(self.session_row_to_domain(row, vec![])))
+    }
+
     /// Get a session by ID (without orders — use `get_session_with_orders` for the full view).
     pub async fn get_session_by_id(&self, id: Uuid) -> Result<Option<OrderSession>> {
         let row = sqlx::query_as!(
@@ -993,4 +1076,15 @@ impl OrderRepository {
         }
     }
 
+}
+
+/// Outcome of [`OrderRepository::create_session_unless_open`].
+#[derive(Debug)]
+pub enum SessionJoin {
+    /// No session was open: this one was just created.
+    Created(OrderSession),
+    /// Exactly one session was already open: use it.
+    Joined(OrderSession),
+    /// Several sessions are open: the user must choose.
+    Ambiguous,
 }

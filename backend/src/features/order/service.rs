@@ -22,7 +22,7 @@ use crate::features::order::{
         OfferGroupSummary, SessionOrderSummary, UpdateOrderSessionRequest,
         UpdateOrderSettingsRequest,
     },
-    repository::OrderRepository,
+    repository::{OrderRepository, SessionJoin},
 };
 
 /// Aggregate all orders for a session into a structured summary.
@@ -222,6 +222,35 @@ impl OrderService {
         request: CreateOrderSession,
         user_id: Uuid,
     ) -> Result<OrderSession> {
+        Self::validate_session_times(&request)?;
+
+        let session = self.repository.create_session(request, user_id).await?;
+        // Wake the scheduler — a new session's end_date may be earlier than
+        // the current sleep target.
+        self.scheduler_notify.notify_one();
+        Ok(session)
+    }
+
+    /// Create a session unless one is already open for the restaurant, in
+    /// which case that one is returned (see [`SessionJoin`]).
+    ///
+    /// Used when someone orders without having seen any pickup slot: if
+    /// someone else created a slot in the meantime, the order joins it instead
+    /// of creating a second one.
+    pub async fn create_or_join_session(
+        &self,
+        request: CreateOrderSession,
+        user_id: Uuid,
+    ) -> Result<SessionJoin> {
+        Self::validate_session_times(&request)?;
+        let result = self.repository.create_session_unless_open(request, user_id).await?;
+        if matches!(result, SessionJoin::Created(_)) {
+            self.scheduler_notify.notify_one();
+        }
+        Ok(result)
+    }
+
+    fn validate_session_times(request: &CreateOrderSession) -> Result<()> {
         // Validate: end_date must be after start_date
         if request.end_date <= request.start_date {
             return Err(anyhow!(
@@ -237,12 +266,7 @@ impl OrderService {
                 ));
             }
         }
-
-        let session = self.repository.create_session(request, user_id).await?;
-        // Wake the scheduler — a new session's end_date may be earlier than
-        // the current sleep target.
-        self.scheduler_notify.notify_one();
-        Ok(session)
+        Ok(())
     }
 
     /// Get an order session by ID (without orders).
@@ -1017,10 +1041,19 @@ impl OrderService {
             allow_late: false,
         };
 
-        let session = self.repository.create_session(create_request, user_id).await?;
-        // Wake the scheduler — a new auto-created session needs tracking.
-        self.scheduler_notify.notify_one();
-        Ok(session)
+        // Locked check-and-create: a concurrent order may have created a
+        // session since resolve_session looked.
+        match self.repository.create_session_unless_open(create_request, user_id).await? {
+            SessionJoin::Created(session) => {
+                // Wake the scheduler — a new auto-created session needs tracking.
+                self.scheduler_notify.notify_one();
+                Ok(session)
+            }
+            SessionJoin::Joined(session) => Ok(session),
+            SessionJoin::Ambiguous => Err(anyhow!(
+                "Multiple pickup sessions are available. Please select which session to order in."
+            )),
+        }
     }
 
     /// Compute the total price for a non-offer order.

@@ -27,6 +27,8 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-hungryayam}:${POSTGRES_PASSWORD:-hungryayam}@db:5432/${POSTGRES_DB:-hungryayam}
       BIND_ADDR: 0.0.0.0:3000
       UPLOAD_DIR: /data/uploads
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
+      SECURE_COOKIES: ${SECURE_COOKIES:-true}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
       NOTIFICATION_SECRET: ${NOTIFICATION_SECRET:-}

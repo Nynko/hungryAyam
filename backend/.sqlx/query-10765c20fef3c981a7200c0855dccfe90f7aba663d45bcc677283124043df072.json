@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT ros.timezone\n        FROM order_sessions os\n        JOIN restaurant_order_settings ros ON ros.restaurant_id = os.restaurant_id\n        WHERE os.id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "timezone",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "10765c20fef3c981a7200c0855dccfe90f7aba663d45bcc677283124043df072"
+}

@@ -57,6 +57,11 @@ pub fn render_sms_message(template: Option<&str>, pickup_time: &str, orders: &st
     }
 }
 
+/// Format a pickup time as `HH:MM` in the restaurant's timezone.
+pub fn format_pickup_time(t: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> String {
+    t.with_timezone(&tz).format("%H:%M").to_string()
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -90,8 +95,26 @@ pub async fn send_order_notification(
         .await
         .unwrap_or_default();
 
+    // Show the pickup time in the restaurant's local time, not UTC
+    let timezone: Option<String> = sqlx::query_scalar!(
+        r#"
+        SELECT ros.timezone
+        FROM order_sessions os
+        JOIN restaurant_order_settings ros ON ros.restaurant_id = os.restaurant_id
+        WHERE os.id = $1
+        "#,
+        session_id,
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_default();
+    let tz: chrono_tz::Tz = timezone
+        .as_deref()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(chrono_tz::UTC);
+
     let pickup = pickup_time
-        .map(|t| t.format("%H:%M").to_string())
+        .map(|t| format_pickup_time(t, tz))
         .unwrap_or_else(|| "not set".to_string());
 
     let phone = restaurant_phone.unwrap_or("—");
@@ -147,3 +170,19 @@ pub async fn send_order_notification(
 }
 
 pub mod routes;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn pickup_time_uses_restaurant_timezone() {
+        let winter = chrono::Utc.with_ymd_and_hms(2026, 11, 30, 11, 0, 0).unwrap();
+        let summer = chrono::Utc.with_ymd_and_hms(2026, 7, 1, 10, 15, 0).unwrap();
+        assert_eq!(format_pickup_time(winter, chrono_tz::Europe::Paris), "12:00");
+        assert_eq!(format_pickup_time(summer, chrono_tz::Europe::Paris), "12:15");
+        assert_eq!(format_pickup_time(winter, chrono_tz::Asia::Singapore), "19:00");
+        assert_eq!(format_pickup_time(winter, chrono_tz::UTC), "11:00");
+    }
+}

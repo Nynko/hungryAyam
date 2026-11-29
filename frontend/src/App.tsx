@@ -11,6 +11,7 @@ import Admin from "./pages/Admin";
 import Login from "./pages/Login";
 import NotFound from "./pages/NotFound";
 import Setup from "./pages/Setup";
+import VerifyEmail from "./pages/VerifyEmail";
 import { setupCompleted, setupLoading, setupError, checkSetupStatus } from "./stores/setupStore";
 import { checkAuth, checkSiteAccess, hasSiteAccess, verifyMagicLink } from "./stores/authStore";
 
@@ -82,6 +83,7 @@ export default function App() {
           <Route path="/statistics" component={Statistics} />
           <Route path="/admin" component={Admin} />
           <Route path="/login" component={Login} />
+          <Route path="/verify-email" component={VerifyEmail} />
           <Route path="*404" component={NotFound} />
         </Router>
       </Match>

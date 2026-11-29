@@ -249,7 +249,6 @@ function ActiveSessionCard(props: {
   restaurant: Restaurant;
   onChanged: () => void;
 }) {
-  const [showOrders, setShowOrders] = createSignal(false);
   const orderCount = createMemo(() => props.session.orders?.length ?? 0);
 
   return (
@@ -324,19 +323,10 @@ function ActiveSessionCard(props: {
           />
         </Show>
 
-        {/* Toggle to see orders */}
+        {/* Orders — always shown: there are only a few active sessions */}
         <Show when={orderCount() > 0}>
-          <button
-            class="button is-small is-light"
-            onClick={() => setShowOrders(!showOrders())}
-          >
-            <span class="mr-1">{showOrders() ? "▼" : "▶"}</span>
-            {showOrders() ? "Hide" : "Show"} orders ({orderCount()})
-          </button>
-
-          <Show when={showOrders()}>
-            <SessionOrderList session={props.session} />
-          </Show>
+          <p class="is-size-7 has-text-weight-semibold mb-1">Orders ({orderCount()})</p>
+          <SessionOrderList session={props.session} />
         </Show>
 
         <Show when={orderCount() === 0}>

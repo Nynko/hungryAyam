@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT i.id as item_id, i.name as item_name,\n                   ar.id, ar.valid_from, ar.valid_to, ar.start_time, ar.end_time, ar.weekdays,\n                   ar.public_holidays_country, ar.public_holidays_mode, ar.active\n            FROM items i\n            JOIN availability_rules ar ON ar.id = i.availability_rule_id\n            WHERE i.id = ANY($1)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "item_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "valid_from",
+        "type_info": "Date"
+      },
+      {
+        "ordinal": 4,
+        "name": "valid_to",
+        "type_info": "Date"
+      },
+      {
+        "ordinal": 5,
+        "name": "start_time",
+        "type_info": "Time"
+      },
+      {
+        "ordinal": 6,
+        "name": "end_time",
+        "type_info": "Time"
+      },
+      {
+        "ordinal": 7,
+        "name": "weekdays",
+        "type_info": "Int2Array"
+      },
+      {
+        "ordinal": 8,
+        "name": "public_holidays_country",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "public_holidays_mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "active",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f2cde4d71d352a7072aed7d6afd16303f38e07d56ee6c69c5c7ff5eaff3f1bc9"
+}

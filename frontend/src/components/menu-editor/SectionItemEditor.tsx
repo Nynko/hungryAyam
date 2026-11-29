@@ -5,6 +5,9 @@ import { setupSortableItem } from "@/lib/dnd";
 import type { SortableItemState } from "@/lib/dnd";
 import DropIndicator from "./DropIndicator";
 import ImageUploadField from "@/components/ImageUploadField";
+import AvailabilityRuleEditor from "@/components/AvailabilityRuleEditor";
+import type { AvailabilityRule } from "@bindings/AvailabilityRule";
+import { describeRule } from "@/lib/availability";
 
 interface SectionItemEditorProps {
   sectionId: string;
@@ -38,6 +41,11 @@ function parsePriceCents(value: string): number | null {
 export default function SectionItemEditor(props: SectionItemEditorProps) {
   const [expanded, setExpanded] = createSignal(false);
   const [confirmRemove, setConfirmRemove] = createSignal(false);
+  // Item availability rule ("Tuesdays only"…). Saved immediately by the rule
+  // editor, independently of the menu save.
+  const [availabilityRule, setAvailabilityRule] = createSignal<AvailabilityRule | null>(
+    props.sectionItem.item.availability_rule ?? null,
+  );
 
   let containerRef!: HTMLDivElement;
   let handleRef!: HTMLSpanElement;
@@ -198,6 +206,11 @@ export default function SectionItemEditor(props: SectionItemEditorProps) {
                 Unavailable
               </span>
             </Show>
+            <Show when={describeRule(availabilityRule())}>
+              <span class="tag is-light is-small ml-2" style={{ "vertical-align": "middle" }}>
+                🗓 {describeRule(availabilityRule())}
+              </span>
+            </Show>
             <Show when={props.sectionItem.isNew}>
               <span class="tag is-info is-light is-small ml-2" style={{ "vertical-align": "middle" }}>
                 New
@@ -344,6 +357,27 @@ export default function SectionItemEditor(props: SectionItemEditorProps) {
               value={item().image_url ?? null}
               onChange={(url) => handleImageUrlChange(url ?? "")}
             />
+          </div>
+
+          {/* Availability rule (days, hours, dates) */}
+          <div class="column is-12">
+            <label class="label is-small">
+              Availability schedule
+              <span class="has-text-grey-light has-text-weight-normal">
+                {" "}— optional, e.g. only on some weekdays. Applies wherever this item is used.
+              </span>
+            </label>
+            <Show
+              when={!props.sectionItem.item.isNew}
+              fallback={<p class="help has-text-grey">Save the menu first to set a schedule for this new item.</p>}
+            >
+              <AvailabilityRuleEditor
+                rule={availabilityRule()}
+                entityType="item"
+                entityId={props.sectionItem.item.id}
+                onChanged={(rule) => setAvailabilityRule(rule)}
+              />
+            </Show>
           </div>
 
           {/* Availability toggle + Remove */}

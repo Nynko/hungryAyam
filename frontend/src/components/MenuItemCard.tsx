@@ -1,4 +1,5 @@
 import { Show, For, createSignal } from "solid-js";
+import { describeRule, isItemAvailable } from "@/lib/availability";
 import { isImageSrc } from "@/lib/imageUrl";
 import type { MenuSectionItem } from "@bindings/MenuSectionItem";
 import ImageLightbox from "@/components/ImageLightbox";
@@ -22,7 +23,8 @@ export default function MenuItemCard(props: MenuItemCardProps) {
     return override != null ? override : item().base_price_cents;
   };
   const hasOverride = () => props.sectionItem.price_override_cents != null;
-  const isAvailable = () => props.sectionItem.is_available && item().active;
+  const isAvailable = () => isItemAvailable(props.sectionItem);
+  const ruleLabel = () => describeRule(item().availability_rule);
 
   return (
     <div
@@ -86,6 +88,15 @@ export default function MenuItemCard(props: MenuItemCardProps) {
                 <Show when={!isAvailable()}>
                   <span class="tag is-warning ml-2" style={{ "vertical-align": "middle" }}>
                     Unavailable
+                  </span>
+                </Show>
+                <Show when={ruleLabel()}>
+                  <span
+                    class="tag is-light ml-2"
+                    style={{ "vertical-align": "middle" }}
+                    title="Availability of this item"
+                  >
+                    🗓 {ruleLabel()}
                   </span>
                 </Show>
               </p>

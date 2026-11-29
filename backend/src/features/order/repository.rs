@@ -74,6 +74,44 @@ impl OrderRepository {
         Ok(self.session_row_to_domain(row, vec![]))
     }
 
+    /// Availability rules attached to the given items (items without a rule
+    /// are omitted). Returns `(item_id, item_name, rule)`.
+    pub async fn item_availability_rules(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, String, crate::features::availability::domain::AvailabilityRule)>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT i.id as item_id, i.name as item_name,
+                   ar.id, ar.valid_from, ar.valid_to, ar.start_time, ar.end_time, ar.weekdays,
+                   ar.public_holidays_country, ar.public_holidays_mode, ar.active
+            FROM items i
+            JOIN availability_rules ar ON ar.id = i.availability_rule_id
+            WHERE i.id = ANY($1)
+            "#,
+            item_ids,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let rule = crate::features::availability::db_model::AvailabilityRuleRow {
+                    id: r.id,
+                    valid_from: r.valid_from,
+                    valid_to: r.valid_to,
+                    start_time: r.start_time,
+                    end_time: r.end_time,
+                    weekdays: r.weekdays,
+                    public_holidays_country: r.public_holidays_country,
+                    public_holidays_mode: r.public_holidays_mode,
+                    active: r.active,
+                };
+                (r.item_id, r.item_name, rule.into())
+            })
+            .collect())
+    }
+
     /// Atomically return the restaurant's open session, or create one if none
     /// is open.
     ///

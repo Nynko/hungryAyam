@@ -1,4 +1,5 @@
 import { createStore, produce, reconcile } from "solid-js/store";
+import type { AvailabilityRule } from "@bindings/AvailabilityRule";
 import { createSignal, batch } from "solid-js";
 import type { Menu } from "@bindings/Menu";
 import type { MenuSection } from "@bindings/MenuSection";
@@ -112,6 +113,9 @@ export interface DraftItem {
   image_url: string | null;
   active: boolean;
   tags: { id: string | null; name: string | null }[];
+  /** Availability rule of the catalog item, as loaded (edited directly via
+   *  the rule editor, not through the menu save). */
+  availability_rule?: AvailabilityRule | null;
 }
 
 export interface DraftSectionItem {
@@ -183,6 +187,7 @@ function menuSectionItemToDraft(si: MenuSectionItem): DraftSectionItem {
       image_url: si.item.image_url,
       active: si.item.active,
       tags: si.item.tags.map((t) => ({ id: t.id, name: t.name })),
+      availability_rule: si.item.availability_rule,
     },
   };
 }

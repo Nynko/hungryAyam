@@ -15,3 +15,24 @@ pub struct AvailabilityRuleRow {
     pub public_holidays_mode: Option<String>,
     pub active: bool,
 }
+
+impl From<AvailabilityRuleRow> for super::domain::AvailabilityRule {
+    fn from(r: AvailabilityRuleRow) -> Self {
+        use super::domain::PublicHolidaysMode;
+        Self {
+            id: r.id,
+            valid_from: r.valid_from,
+            valid_to: r.valid_to,
+            start_time: r.start_time,
+            end_time: r.end_time,
+            weekdays: r.weekdays,
+            public_holidays_country: r.public_holidays_country,
+            public_holidays_mode: r.public_holidays_mode.as_deref().and_then(|s| match s {
+                "exclude" => Some(PublicHolidaysMode::Exclude),
+                "only" => Some(PublicHolidaysMode::Only),
+                _ => None,
+            }),
+            active: r.active,
+        }
+    }
+}

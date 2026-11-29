@@ -147,6 +147,52 @@ mod order_session_tests {
     }
 
     #[sqlx::test]
+    async fn item_availability_rule_is_enforced_for_the_pickup_day(pool: PgPool) {
+        let (_, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+
+        let (status, item) = create(&router, &token, "/api/items", json!({
+            "restaurant_id": rid, "name": "Couscous du mardi", "description": null,
+            "base_price_cents": 1200, "image_url": null, "tags": []
+        })).await;
+        assert!(status.is_success(), "{item}");
+        let item_id = item["data"]["id"].as_str().unwrap().to_string();
+
+        // Tuesdays only (ISO: Monday = 0)
+        let (status, rule) = create(&router, &token, "/api/availability-rules", json!({
+            "valid_from": null, "valid_to": null, "start_time": null, "end_time": null,
+            "weekdays": [1], "public_holidays_country": null, "public_holidays_mode": null, "active": true
+        })).await;
+        assert!(status.is_success(), "{rule}");
+        let (status, body) = create(&router, &token, &format!("/api/items/{item_id}/availability-rule"),
+            json!({"availability_rule_id": rule["data"]["id"]})).await;
+        assert!(status.is_success(), "{body}");
+
+        let session_on = |day: &str| json!({
+            "restaurant_id": rid,
+            "start_date": format!("2030-01-{day}T09:00:00Z"),
+            "end_date": format!("2030-01-{day}T11:00:00Z"),
+            "pickup_time": format!("2030-01-{day}T12:00:00Z"),
+            "allow_late": false,
+        });
+        let order = |session_id: &Value| json!({
+            "restaurant_id": rid, "session_id": session_id, "offer_id": null,
+            "items": [{"item_id": item_id, "slot_id": null, "notes": null}]
+        });
+
+        // 2030-01-01 is a Tuesday: accepted
+        let (_, tuesday) = create(&router, &token, "/api/order-sessions", session_on("01")).await;
+        let (status, body) = create(&router, &token, "/api/orders", order(&tuesday["data"]["id"])).await;
+        assert!(status.is_success(), "{body}");
+
+        // 2030-01-02 is a Wednesday: refused, naming the item
+        let (_, wednesday) = create(&router, &token, "/api/order-sessions", session_on("02")).await;
+        let (status, body) = create(&router, &token, "/api/orders", order(&wednesday["data"]["id"])).await;
+        assert!(!status.is_success());
+        assert!(body["error"].as_str().unwrap().contains("Couscous du mardi"), "{body}");
+    }
+
+    #[sqlx::test]
     async fn concurrent_joins_create_a_single_session(pool: PgPool) {
         let (user_id, _, rid) = seed(&pool).await;
         let repo = OrderRepository::new(pool.clone());

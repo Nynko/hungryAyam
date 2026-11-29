@@ -739,6 +739,12 @@ impl OrderService {
             ));
         }
 
+        // Check item availability rules (e.g. "Tuesdays only") for the day the
+        // order is for: the pickup time, or the closing time if none, in the
+        // restaurant's timezone. Ordering on Monday evening for a Tuesday
+        // pickup is therefore allowed.
+        self.check_items_available(&item_ids, &session).await?;
+
         // Compute total price — offer-based or item-sum
         let (total_price_cents, validated_offer_id) = if let Some(offer_id) = request.offer_id {
             // Validate the offer and all slot selections
@@ -1054,6 +1060,30 @@ impl OrderService {
                 "Multiple pickup sessions are available. Please select which session to order in."
             )),
         }
+    }
+
+    async fn check_items_available(&self, item_ids: &[Uuid], session: &OrderSession) -> Result<()> {
+        let rules = self.repository.item_availability_rules(item_ids).await?;
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let settings = self.repository.get_or_create_settings(session.restaurant_id).await?;
+        let tz: Tz = settings.timezone.parse().unwrap_or(chrono_tz::UTC);
+        let at = session.pickup_time.unwrap_or(session.end_date).with_timezone(&tz);
+
+        let unavailable: Vec<String> = rules
+            .into_iter()
+            .filter(|(_, _, rule)| !rule.is_available_at(at.date_naive(), at.time()))
+            .map(|(_, name, _)| name)
+            .collect();
+        if !unavailable.is_empty() {
+            return Err(anyhow!(
+                "Not available for this pickup ({}): {}",
+                at.format("%a %d/%m %H:%M"),
+                unavailable.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     /// Compute the total price for a non-offer order.

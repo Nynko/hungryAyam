@@ -1,4 +1,5 @@
 import { Show, For, createMemo, createSignal } from "solid-js";
+import { describeRule, isItemAvailable } from "@/lib/availability";
 import { isImageSrc } from "@/lib/imageUrl";
 import type { MenuSectionItem } from "@bindings/MenuSectionItem";
 import { addToCart, getCart, formatPrice } from "@/stores/orderStore";
@@ -16,7 +17,8 @@ export default function OrderableMenuItemCard(props: OrderableMenuItemCardProps)
     return override != null ? override : item().base_price_cents;
   };
   const hasOverride = () => props.sectionItem.price_override_cents != null;
-  const isAvailable = () => props.sectionItem.is_available && item().active;
+  const isAvailable = () => isItemAvailable(props.sectionItem);
+  const ruleLabel = () => describeRule(item().availability_rule);
 
   /** How many times this specific item is already in the cart. */
   const quantityInCart = createMemo(() => {
@@ -98,6 +100,15 @@ export default function OrderableMenuItemCard(props: OrderableMenuItemCardProps)
                     style={{ "vertical-align": "middle" }}
                   >
                     Unavailable
+                  </span>
+                </Show>
+                <Show when={ruleLabel()}>
+                  <span
+                    class="tag is-light ml-2"
+                    style={{ "vertical-align": "middle" }}
+                    title="Availability of this item"
+                  >
+                    🗓 {ruleLabel()}
                   </span>
                 </Show>
               </p>

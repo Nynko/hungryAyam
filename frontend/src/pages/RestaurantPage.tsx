@@ -35,7 +35,7 @@ import {
 } from "@/stores/orderStore";
 import { getOfferCartCount, fetchActiveOffers } from "@/stores/offerStore";
 import { showConfirm } from "@/stores/confirmStore";
-import { availabilityStatus } from "@/lib/availability";
+import { availabilityStatus, setItemAvailabilityDate } from "@/lib/availability";
 import { isImageSrc } from "@/lib/imageUrl";
 
 async function fetchRestaurant(id: string): Promise<Restaurant> {
@@ -246,6 +246,14 @@ export default function RestaurantPage() {
   const orderableSessions = createMemo(() =>
     openSessions().filter((s) => s.status === "Open"),
   );
+
+  // Item availability rules ("Tuesdays only"…) are evaluated for the pickup
+  // of the session orders would go to, like the backend does.
+  createEffect(() => {
+    const s = orderableSessions()[0];
+    setItemAvailabilityDate(s ? new Date(s.pickup_time ?? s.end_date) : null);
+  });
+  onCleanup(() => setItemAvailabilityDate(null));
 
   // Can place orders if restaurant is available and at least one open session exists
   // (or none — backend will auto-create if configured to do so)

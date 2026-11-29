@@ -1,4 +1,6 @@
+import { createSignal } from "solid-js";
 import type { AvailabilityRule } from "@bindings/AvailabilityRule";
+import type { MenuSectionItem } from "@bindings/MenuSectionItem";
 
 /**
  * Check whether an availability rule allows access at the given date and time.
@@ -142,6 +144,49 @@ export function availabilityStatus(rule: AvailabilityRule | null | undefined): {
     available: false,
     reason: reasons.join(" · ") || "Currently unavailable",
   };
+}
+
+// ── Item availability ──────────────────────────────────────────────
+
+/**
+ * Moment item rules are evaluated at: the pickup time of the current order
+ * session (set by the restaurant page), or now. Matches the backend, which
+ * checks item rules against the session's pickup time.
+ */
+const [itemAvailabilityDate, setItemAvailabilityDate] = createSignal<Date | null>(null);
+export { setItemAvailabilityDate };
+
+/** Whether a menu item can be ordered: manual toggle, catalog flag and rule. */
+export function isItemAvailable(si: MenuSectionItem): boolean {
+  if (!si.is_available || !si.item.active) return false;
+  const rule = si.item.availability_rule;
+  if (!rule || !rule.active) return true;
+  return isAvailableAt(rule, itemAvailabilityDate() ?? new Date());
+}
+
+/**
+ * Short description of when a rule allows availability, e.g. "Tue, Thu ·
+ * 11:30 – 14:00". Empty string when there's no active rule.
+ */
+export function describeRule(rule: AvailabilityRule | null | undefined): string {
+  if (!rule || !rule.active) return "";
+  const parts: string[] = [];
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  if (rule.weekdays && rule.weekdays.length > 0 && rule.weekdays.length < 7) {
+    const days = [...rule.weekdays].sort((a, b) => a - b).map((d) => DAYS[d]).join(", ");
+    parts.push(rule.weekdays.length === 1 ? `${days} only` : days);
+  }
+  const start = rule.start_time?.slice(0, 5);
+  const end = rule.end_time?.slice(0, 5);
+  if (start && end) parts.push(`${start} – ${end}`);
+  else if (start) parts.push(`from ${start}`);
+  else if (end) parts.push(`until ${end}`);
+  if (rule.valid_from && rule.valid_to) parts.push(`${rule.valid_from} → ${rule.valid_to}`);
+  else if (rule.valid_from) parts.push(`from ${rule.valid_from}`);
+  else if (rule.valid_to) parts.push(`until ${rule.valid_to}`);
+  if (rule.public_holidays_mode === "exclude") parts.push("not on public holidays");
+  if (rule.public_holidays_mode === "only") parts.push("public holidays only");
+  return parts.join(" · ");
 }
 
 // ── Public holiday computation ─────────────────────────────────────

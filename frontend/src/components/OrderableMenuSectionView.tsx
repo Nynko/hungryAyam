@@ -1,4 +1,5 @@
 import { Show, For } from "solid-js";
+import { isItemAvailable } from "@/lib/availability";
 import type { MenuSection } from "@bindings/MenuSection";
 import OrderableMenuItemCard from "./OrderableMenuItemCard";
 
@@ -27,10 +28,10 @@ export default function OrderableMenuSectionView(props: OrderableMenuSectionView
   };
 
   const availableItems = () =>
-    props.section.items.filter((si) => si.is_available && si.item.active);
+    props.section.items.filter((si) => isItemAvailable(si));
 
   const unavailableItems = () =>
-    props.section.items.filter((si) => !si.is_available || !si.item.active);
+    props.section.items.filter((si) => !isItemAvailable(si));
 
   const sortedItems = () => {
     if (props.hideUnavailable) {

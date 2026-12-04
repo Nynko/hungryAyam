@@ -1,4 +1,5 @@
 import { Show, createSignal, createEffect, onCleanup } from "solid-js";
+import ScheduleTag from "@/components/ScheduleTag";
 import type { DraftSectionItem } from "@/stores/menuEditorStore";
 import { updateSectionItem, removeItem } from "@/stores/menuEditorStore";
 import { setupSortableItem } from "@/lib/dnd";
@@ -207,9 +208,7 @@ export default function SectionItemEditor(props: SectionItemEditorProps) {
               </span>
             </Show>
             <Show when={describeRule(availabilityRule())}>
-              <span class="tag is-light is-small ml-2" style={{ "vertical-align": "middle" }}>
-                🗓 {describeRule(availabilityRule())}
-              </span>
+              <ScheduleTag label={describeRule(availabilityRule())} class="is-small ml-2" />
             </Show>
             <Show when={props.sectionItem.isNew}>
               <span class="tag is-info is-light is-small ml-2" style={{ "vertical-align": "middle" }}>

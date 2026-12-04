@@ -1,4 +1,5 @@
 import { Show, For, createMemo, createSignal } from "solid-js";
+import ScheduleTag from "@/components/ScheduleTag";
 import { describeRule, isItemAvailable } from "@/lib/availability";
 import { isImageSrc } from "@/lib/imageUrl";
 import type { MenuSectionItem } from "@bindings/MenuSectionItem";
@@ -103,13 +104,7 @@ export default function OrderableMenuItemCard(props: OrderableMenuItemCardProps)
                   </span>
                 </Show>
                 <Show when={ruleLabel()}>
-                  <span
-                    class="tag is-light ml-2"
-                    style={{ "vertical-align": "middle" }}
-                    title="Availability of this item"
-                  >
-                    🗓 {ruleLabel()}
-                  </span>
+                  <ScheduleTag label={ruleLabel()} class="ml-2" />
                 </Show>
               </p>
               <Show when={item().description}>

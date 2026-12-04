@@ -1,12 +1,10 @@
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
 import type { ApiResponse } from "@bindings/ApiResponse";
 import type { SessionChat as SessionChatData } from "@bindings/SessionChat";
 import type { SessionMessage } from "@bindings/SessionMessage";
 import type { SendMessageRequest } from "@bindings/SendMessageRequest";
 import { isAdmin } from "@/stores/authStore";
-
-/** How often the chat is refreshed while visible. */
-const REFRESH_MS = 20_000;
+import { coalesce, useLiveEvents } from "@/lib/live";
 
 function fmtTime(iso: string): string {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -36,7 +34,7 @@ export default function SessionChat(props: {
     setReplyEnabled(data.reply_enabled);
   };
 
-  const load = async () => {
+  const load = coalesce(async () => {
     try {
       const res = await fetch(`/api/order-sessions/${props.sessionId}/messages`);
       const json: ApiResponse<SessionChatData> = await res.json();
@@ -46,7 +44,7 @@ export default function SessionChat(props: {
     } finally {
       setLoaded(true);
     }
-  };
+  });
 
   const send = async () => {
     const body = draft().trim();
@@ -74,10 +72,9 @@ export default function SessionChat(props: {
     }
   };
 
-  onMount(() => {
-    load();
-    const timer = setInterval(load, REFRESH_MS);
-    onCleanup(() => clearInterval(timer));
+  onMount(load);
+  useLiveEvents((event) => {
+    if (event.type === "resync" || (event.type === "messages" && event.session_id === props.sessionId)) load();
   });
 
   return (

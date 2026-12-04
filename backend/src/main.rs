@@ -143,6 +143,11 @@ async fn main() -> anyhow::Result<()> {
         .with_incoming_sms_token(incoming_sms_token);
 
     // --------------------------------------------------
+    // Live updates (database notifications → open pages)
+    // --------------------------------------------------
+    state.live.spawn_listener(db.clone());
+
+    // --------------------------------------------------
     // Background scheduler (menu auto-reset, session auto-close)
     // --------------------------------------------------
     scheduler::spawn_scheduler(db, scheduler_notify, scheduler_email, scheduler_secret, scheduler_sms);

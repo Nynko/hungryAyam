@@ -225,6 +225,298 @@ mod order_session_tests {
         assert_eq!(ids.len(), 1);
         assert_eq!(open_session_count(&pool, rid).await, 1);
     }
+
+    // ── Paid items ────────────────────────────────────────────────
+
+    async fn get(router: &Router, token: &str, uri: &str) -> Value {
+        let req = Request::get(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    async fn seed_item(pool: &PgPool, user_id: Uuid, rid: Uuid, name: &str, cents: i32) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO items (restaurant_id, name, base_price_cents, created_by, updated_by) \
+             VALUES ($1, $2, $3, $4, $4) RETURNING id",
+        )
+        .bind(rid)
+        .bind(name)
+        .bind(cents)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn new_session(router: &Router, token: &str, rid: Uuid) -> String {
+        let (status, s) = create(router, token, "/api/order-sessions", session_body(rid, "2030-01-01T12:00:00Z")).await;
+        assert_eq!(status, StatusCode::CREATED, "{s}");
+        s["data"]["id"].as_str().unwrap().to_string()
+    }
+
+    fn order_body(rid: Uuid, session_id: &str, items: &[Uuid]) -> Value {
+        let items: Vec<Value> =
+            items.iter().map(|id| json!({"item_id": id, "slot_id": null, "notes": null})).collect();
+        json!({"restaurant_id": rid, "session_id": session_id, "offer_id": null, "items": items})
+    }
+
+    /// Place an order and return the ids of its order items.
+    async fn place(router: &Router, token: &str, rid: Uuid, session_id: &str, items: &[Uuid]) -> Vec<String> {
+        let (status, o) = create(router, token, "/api/orders", order_body(rid, session_id, items)).await;
+        assert_eq!(status, StatusCode::CREATED, "{o}");
+        o["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn paid_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_items WHERE paid_at IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn paid_items_leave_only_the_unpaid_summary(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+        let sid = new_session(&router, &token, rid).await;
+        let items = place(&router, &token, rid, &sid, &[nasi, nasi]).await;
+
+        let uri = format!("/api/order-sessions/{sid}/paid-items");
+        let full = format!("/api/order-sessions/{sid}/summary");
+        let unpaid = format!("{full}?unpaid_only=true");
+
+        let (status, body) = create(&router, &token, &uri, json!({"order_item_ids": [items[0]], "paid": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let paid = body["data"][0]["items"].as_array().unwrap().iter().filter(|i| !i["paid_at"].is_null()).count();
+        assert_eq!(paid, 1);
+        assert_eq!(get(&router, &token, &unpaid).await["data"]["regular_items"][0]["quantity"], 1);
+        assert_eq!(get(&router, &token, &full).await["data"]["regular_items"][0]["quantity"], 2);
+
+        // Still possible once finished, and reversible
+        sqlx::query("UPDATE order_sessions SET status = 5").execute(&pool).await.unwrap();
+        let (status, _) = create(&router, &token, &uri, json!({"order_item_ids": [items[0]], "paid": false})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(get(&router, &token, &unpaid).await["data"]["regular_items"][0]["quantity"], 2);
+    }
+
+    #[sqlx::test]
+    async fn paying_one_item_of_an_offer_pays_the_whole_order(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let main = seed_item(&pool, user_id, rid, "Ayam", 1000).await;
+        let drink = seed_item(&pool, user_id, rid, "Es Teh", 300).await;
+        let sid = new_session(&router, &token, rid).await;
+        let bundle = place(&router, &token, rid, &sid, &[main, drink]).await;
+        place(&router, &token, rid, &sid, &[main]).await;
+
+        // Turn the first order into an offer order
+        let offer_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO offers (restaurant_id, title, base_price_cents, created_by) VALUES ($1, 'Menu', 1200, $2) RETURNING id",
+        )
+        .bind(rid)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE orders SET offer_id = $1 WHERE id = (SELECT order_id FROM order_items WHERE id = $2::uuid)")
+            .bind(offer_id)
+            .bind(&bundle[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let uri = format!("/api/order-sessions/{sid}/paid-items");
+        let (status, body) = create(&router, &token, &uri, json!({"order_item_ids": [bundle[0]], "paid": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(paid_count(&pool).await, 2); // both bundle items, not the other order
+
+        let summary = get(&router, &token, &format!("/api/order-sessions/{sid}/summary?unpaid_only=true")).await;
+        assert_eq!(summary["data"]["offer_groups"], json!([]));
+        assert_eq!(summary["data"]["regular_items"][0]["quantity"], 1);
+    }
+
+    #[sqlx::test]
+    async fn invalid_payments_are_rejected_and_change_nothing(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+        let s1 = new_session(&router, &token, rid).await;
+        let s2 = new_session(&router, &token, rid).await;
+        let mine = place(&router, &token, rid, &s1, &[nasi]).await;
+        let other = place(&router, &token, rid, &s2, &[nasi]).await;
+        let uri = format!("/api/order-sessions/{s1}/paid-items");
+
+        // One valid id + one from another session; nothing selected; no site access
+        let mixed = json!({"order_item_ids": [mine[0], other[0]], "paid": true});
+        assert!(!create(&router, &token, &uri, mixed).await.0.is_success());
+        assert!(!create(&router, &token, &uri, json!({"order_item_ids": [], "paid": true})).await.0.is_success());
+        let valid = json!({"order_item_ids": [mine[0]], "paid": true});
+        assert_eq!(create(&router, "wrong-token", &uri, valid.clone()).await.0, StatusCode::FORBIDDEN);
+
+        // Cancelled session
+        let (status, _) = create(&router, &token, &format!("/api/order-sessions/{s1}/cancel"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!create(&router, &token, &uri, valid).await.0.is_success());
+
+        assert_eq!(paid_count(&pool).await, 0);
+    }
+
+    // ── Concurrency ───────────────────────────────────────────────
+
+    #[sqlx::test]
+    async fn concurrent_payments_do_not_deadlock_or_overwrite(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+        let sid = new_session(&router, &token, rid).await;
+        let items = place(&router, &token, rid, &sid, &[nasi; 6]).await;
+        let uri = format!("/api/order-sessions/{sid}/paid-items");
+
+        // Overlapping selections, in opposite orders
+        let results = futures::future::join_all((0..10).map(|i| {
+            let (router, token, uri, mut ids) = (router.clone(), token.clone(), uri.clone(), items.clone());
+            if i % 2 == 0 { ids.reverse(); }
+            tokio::spawn(async move {
+                create(&router, &token, &uri, json!({"order_item_ids": ids, "paid": true})).await
+            })
+        }))
+        .await;
+        for r in results {
+            let (status, body) = r.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(paid_count(&pool).await, 6);
+
+        // Only the first payment set paid_at
+        let distinct: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT paid_at) FROM order_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(distinct, 1);
+    }
+
+    #[sqlx::test]
+    async fn only_one_concurrent_send_request_wins(pool: PgPool) {
+        let (_, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let sid = new_session(&router, &token, rid).await;
+        let (status, _) = create(&router, &token, &format!("/api/order-sessions/{sid}/close"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let uri = format!("/api/order-sessions/{sid}/request");
+        let results = futures::future::join_all((0..10).map(|_| {
+            let (router, token, uri) = (router.clone(), token.clone(), uri.clone());
+            tokio::spawn(async move { create(&router, &token, &uri, json!({})).await.0 })
+        }))
+        .await;
+        let won = results.into_iter().filter(|r| r.as_ref().unwrap().is_success()).count();
+        assert_eq!(won, 1);
+    }
+
+    #[sqlx::test]
+    async fn stale_status_transition_is_refused(pool: PgPool) {
+        use crate::features::order::domain::order_session::OrderSessionStatus as S;
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let sid: Uuid = new_session(&router, &token, rid).await.parse().unwrap();
+        let repo = OrderRepository::new(pool.clone());
+
+        // Cancelled between the check (Confirmed) and the write (Finished)
+        sqlx::query("UPDATE order_sessions SET status = 2").execute(&pool).await.unwrap();
+        let result = repo.set_session_status(sid, &[S::Confirmed], S::Finished, user_id).await.unwrap();
+        assert!(result.is_none());
+        assert_eq!(repo.get_session_by_id(sid).await.unwrap().unwrap().status, S::Cancelled);
+    }
+
+    /// The close transaction is held open while an order is being placed: the
+    /// order must wait for it, then be refused (the SMS is already written).
+    #[sqlx::test]
+    async fn order_waiting_on_a_closing_session_is_refused(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+        let sid = new_session(&router, &token, rid).await;
+
+        let mut closing = pool.begin().await.unwrap();
+        sqlx::query("UPDATE order_sessions SET status = 1").execute(&mut *closing).await.unwrap();
+
+        let body = order_body(rid, &sid, &[nasi]);
+        let placing = tokio::spawn(async move { create(&router, &token, "/api/orders", body).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!placing.is_finished(), "the order should wait for the session lock");
+        closing.commit().await.unwrap();
+
+        let (status, body) = placing.await.unwrap();
+        assert!(!status.is_success(), "{body}");
+        let orders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders").fetch_one(&pool).await.unwrap();
+        assert_eq!(orders, 0);
+    }
+
+    #[sqlx::test]
+    async fn deleting_the_last_order_never_loses_a_new_one(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+
+        for _ in 0..20 {
+            let sid = new_session(&router, &token, rid).await;
+            let (_, first) = create(&router, &token, "/api/orders", order_body(rid, &sid, &[nasi])).await;
+            let first_id: Uuid = first["data"]["id"].as_str().unwrap().parse().unwrap();
+
+            let repo = OrderRepository::new(pool.clone());
+            let session_id: Uuid = sid.parse().unwrap();
+            let body = order_body(rid, &sid, &[nasi]);
+            let (deleted, (status, second)) = tokio::join!(
+                repo.delete_order(first_id, session_id),
+                create(&router, &token, "/api/orders", body),
+            );
+            assert!(deleted.unwrap().0);
+
+            // Either the new order was refused, or it is still there
+            if status.is_success() {
+                let id: Uuid = second["data"]["id"].as_str().unwrap().parse().unwrap();
+                assert!(repo.get_order_by_id(id).await.unwrap().is_some(), "accepted order was lost");
+            } else {
+                assert!(repo.get_session_by_id(session_id).await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[sqlx::test]
+    async fn opposite_moves_do_not_deadlock(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let nasi = seed_item(&pool, user_id, rid, "Nasi", 1000).await;
+        let s1 = new_session(&router, &token, rid).await;
+        let s2 = new_session(&router, &token, rid).await;
+        let mut orders = vec![];
+        for s in [&s1, &s2, &s1, &s2] {
+            let (_, o) = create(&router, &token, "/api/orders", order_body(rid, s, &[nasi])).await;
+            orders.push(o["data"]["id"].as_str().unwrap().to_string());
+        }
+        let move_to = |order: &str, session: &str| {
+            let (router, token) = (router.clone(), token.clone());
+            let uri = format!("/api/orders/{order}/move-to-session");
+            let body = json!({"new_session_id": session});
+            async move { create(&router, &token, &uri, body).await }
+        };
+        for _ in 0..10 {
+            let (a, b) = tokio::join!(move_to(&orders[0], &s2), move_to(&orders[1], &s1));
+            assert!(a.0.is_success() && b.0.is_success(), "{} {}", a.1, b.1);
+            let (a, b) = tokio::join!(move_to(&orders[0], &s1), move_to(&orders[1], &s2));
+            assert!(a.0.is_success() && b.0.is_success(), "{} {}", a.1, b.1);
+        }
+    }
 }
 
 #[cfg(test)]

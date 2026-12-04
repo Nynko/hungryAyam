@@ -54,6 +54,7 @@ pub struct OrderItemRow {
     pub slot_label: Option<String>,
     pub slot_group: Option<String>,
     pub notes: Option<String>,
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 /// RestaurantOrderSettingsRow — the domain struct derives `FromRow` directly,

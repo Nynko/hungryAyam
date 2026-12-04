@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT os.id,\n               COALESCE(os.pickup_time, os.end_date) as \"day_of!: DateTime<Utc>\",\n               ros.timezone as \"timezone?: String\"\n        FROM order_sessions os\n        LEFT JOIN restaurant_order_settings ros ON ros.restaurant_id = os.restaurant_id\n        WHERE os.status = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "day_of!: DateTime<Utc>",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 2,
+        "name": "timezone?: String",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "6402d2c87c9b25fbf1b0ff32aaf5a7ce8b7630b368ceda624d6fc022a059fd54"
+}

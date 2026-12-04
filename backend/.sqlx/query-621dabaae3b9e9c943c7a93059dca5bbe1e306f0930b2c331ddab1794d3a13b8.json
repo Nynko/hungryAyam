@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE order_sessions\n            SET status     = $1,\n                updated_at = NOW(),\n                updated_by = $3\n            WHERE id = $2\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
+  "query": "\n            UPDATE order_sessions\n            SET status     = $1,\n                updated_at = NOW(),\n                updated_by = $3\n            WHERE id = $2\n              AND status = ANY($4)\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
   "describe": {
     "columns": [
       {
@@ -63,7 +63,8 @@
       "Left": [
         "Int2",
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Int2Array"
       ]
     },
     "nullable": [
@@ -80,5 +81,5 @@
       false
     ]
   },
-  "hash": "5c989e3d98bf65bd42b7e98c5280130c5d5c86e8ede2bcaa653cc5e2c15ed8ea"
+  "hash": "621dabaae3b9e9c943c7a93059dca5bbe1e306f0930b2c331ddab1794d3a13b8"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                WITH inserted AS (\n                    INSERT INTO order_items (order_id, item_id, slot_id, notes)\n                    VALUES ($1, $2, $3, $4)\n                    RETURNING id, order_id, item_id, slot_id, notes\n                )\n                SELECT\n                    ins.id,\n                    ins.order_id,\n                    ins.item_id,\n                    it.name as item_name,\n                    it.base_price_cents as \"item_price_cents: PriceCents\",\n                    ins.slot_id,\n                    ofs.label as \"slot_label?\",\n                    ofs.slot_group as \"slot_group?\",\n                    ins.notes\n                FROM inserted ins\n                JOIN items it ON it.id = ins.item_id\n                LEFT JOIN offer_slots ofs ON ofs.id = ins.slot_id\n                ",
+  "query": "\n            SELECT\n                oi.id,\n                oi.order_id,\n                oi.item_id,\n                it.name as item_name,\n                it.base_price_cents as \"item_price_cents: PriceCents\",\n                oi.slot_id,\n                ofs.label as \"slot_label?\",\n                ofs.slot_group as \"slot_group?\",\n                oi.notes,\n                oi.paid_at\n            FROM order_items oi\n            JOIN items it ON it.id = oi.item_id\n            LEFT JOIN offer_slots ofs ON ofs.id = oi.slot_id\n            WHERE oi.order_id = $1\n            ORDER BY COALESCE(ofs.position, 0) ASC, oi.id ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -47,14 +47,16 @@
         "ordinal": 8,
         "name": "notes",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "paid_at",
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Uuid",
-        "Uuid",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -64,10 +66,11 @@
       false,
       false,
       true,
+      false,
       true,
       true,
       true
     ]
   },
-  "hash": "b8e9345b38fadac5552cdb4fa72cd724221d868d5f15db62a83393754387f7d8"
+  "hash": "18071c75d304905c5cc30abb02a14bd5c3d34f8d90319bf44d0d28597dd021bc"
 }

@@ -18,7 +18,7 @@ use crate::{
         dto::{
             CreateOrderRequest, CreateOrderSessionRequest, MoveOrderToSessionRequest,
             OrderSessionStatusResponse, OrderSummary, SessionOrderSummary,
-            UpdateOrderSessionRequest, UpdateOrderSettingsRequest,
+            SetItemsPaidRequest, UpdateOrderSessionRequest, UpdateOrderSettingsRequest,
         },
         repository::SessionJoin,
         service::aggregate_session_summary,
@@ -43,6 +43,7 @@ pub fn order_routes() -> Router<AppState> {
         .route("/api/order-sessions/:id/finish", post(finish_session))
         .route("/api/order-sessions/:id/reopen", post(reopen_session))
         .route("/api/order-sessions/:id/summary", get(get_session_summary))
+        .route("/api/order-sessions/:id/paid-items", post(set_items_paid))
         // Session listing
         .route(
             "/api/restaurants/:restaurant_id/order-sessions",
@@ -218,6 +219,13 @@ pub async fn close_session(
     })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct SessionSummaryParams {
+    /// When true, leave out the items already marked as paid.
+    #[serde(default)]
+    pub unpaid_only: bool,
+}
+
 /// `GET /api/order-sessions/:id/summary`
 ///
 /// Returns the aggregated order summary for a session: regular items grouped
@@ -227,11 +235,29 @@ pub async fn get_session_summary(
     _site: SiteAccess,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
+    Query(params): Query<SessionSummaryParams>,
 ) -> Result<ApiJson<ApiResponse<SessionOrderSummary>>, ApiError> {
-    let summary = aggregate_session_summary(&app_state.db, id)
+    let summary = aggregate_session_summary(&app_state.db, id, params.unpaid_only)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(ApiJson(ApiResponse::success(summary)))
+}
+
+/// `POST /api/order-sessions/:id/paid-items`
+///
+/// Marks items as paid or unpaid, for anyone's order: whoever is at the till
+/// can tick for the group. Returns the session's updated orders.
+pub async fn set_items_paid(
+    _site: SiteAccess,
+    State(app_state): State<AppState>,
+    Path(id): Path<Uuid>,
+    ApiJson(request): ApiJson<SetItemsPaidRequest>,
+) -> Result<ApiJson<ApiResponse<Vec<Order>>>, ApiError> {
+    let orders = app_state
+        .order_service
+        .set_items_paid(id, &request.order_item_ids, request.paid)
+        .await?;
+    Ok(ApiJson(ApiResponse::success(orders)))
 }
 
 /// Send an order request to the restaurant — transitions Closed → Requested

@@ -20,12 +20,15 @@
 //! 2. **Session auto-close** — When an order session's `end_date` passes and
 //!    the restaurant has `auto_close_session = true`, transition the session
 //!    from `Open` to `Closed`.
-//! 3. **SMS fallback** — When the iPhone Shortcut did not confirm the SMS in
+//! 3. **Session auto-finish** — At the end of the pickup day (restaurant's local
+//!    time), transition Confirmed sessions to `Finished`. They stay active until
+//!    then so that people can still see them when picking up and paying.
+//! 4. **SMS fallback** — When the iPhone Shortcut did not confirm the SMS in
 //!    time, send it through the OVH SMS API instead.
-//! 4. **OVH replies** — While an SMS sent through OVH may still get an answer,
+//! 5. **OVH replies** — While an SMS sent through OVH may still get an answer,
 //!    poll the OVH account for received SMS and add them to the session chat.
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -268,23 +271,8 @@ async fn compute_next_wake(pool: &PgPool) -> anyhow::Result<std::time::Duration>
     }
 
     // ── Session auto-finish candidates ────────────────────────────────
-    // Earliest pickup_time of any Confirmed session (auto-finish trigger).
-    let earliest_finish = sqlx::query_scalar!(
-        r#"
-        SELECT MIN(pickup_time) as "min_pickup: chrono::DateTime<Utc>"
-        FROM order_sessions
-        WHERE status = $1
-          AND pickup_time IS NOT NULL
-        "#,
-        OrderSessionStatus::Confirmed.as_i16(),
-    )
-    .fetch_one(pool)
-    .await?;
-
-    if let Some(pickup_dt) = earliest_finish {
-        if pickup_dt < earliest {
-            earliest = pickup_dt;
-        }
+    for candidate in finish_candidates(pool).await? {
+        earliest = earliest.min(candidate.finish_at);
     }
 
     // ── SMS fallback candidates ───────────────────────────────────────
@@ -761,33 +749,89 @@ pub(crate) async fn run_sms_fallback(
 
 // ─── Session Auto-Finish ──────────────────────────────────────────────────
 
-/// Auto-finish Confirmed sessions whose pickup_time has passed.
+/// End of the local day containing `at`, i.e. the next midnight in `tz`.
+fn end_of_day(at: DateTime<Utc>, tz: chrono_tz::Tz) -> DateTime<Utc> {
+    let date = at.with_timezone(&tz).date_naive();
+    let midnight = date.succ_opt().unwrap_or(date).and_time(chrono::NaiveTime::MIN);
+    // In some timezones the clock change skips midnight: the day then starts at 01:00
+    midnight
+        .and_local_timezone(tz)
+        .earliest()
+        .or_else(|| (midnight + chrono::Duration::hours(1)).and_local_timezone(tz).earliest())
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|| at + chrono::Duration::days(1))
+}
+
+/// A Confirmed session and when it should be finished automatically.
+struct FinishCandidate {
+    session_id: Uuid,
+    /// Pickup time, or closing time if none, as read from the session.
+    day_of: DateTime<Utc>,
+    finish_at: DateTime<Utc>,
+}
+
+async fn finish_candidates(pool: &PgPool) -> anyhow::Result<Vec<FinishCandidate>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT os.id,
+               COALESCE(os.pickup_time, os.end_date) as "day_of!: DateTime<Utc>",
+               ros.timezone as "timezone?: String"
+        FROM order_sessions os
+        LEFT JOIN restaurant_order_settings ros ON ros.restaurant_id = os.restaurant_id
+        WHERE os.status = $1
+        "#,
+        OrderSessionStatus::Confirmed.as_i16(),
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let tz = r.timezone.and_then(|t| t.parse().ok()).unwrap_or(chrono_tz::UTC);
+            FinishCandidate { session_id: r.id, day_of: r.day_of, finish_at: end_of_day(r.day_of, tz) }
+        })
+        .collect())
+}
+
+/// Auto-finish Confirmed sessions at the end of their pickup day.
 async fn run_session_auto_finish(pool: &PgPool, system_user: Uuid) -> anyhow::Result<()> {
+    let now = Utc::now();
+    for candidate in finish_candidates(pool).await? {
+        if candidate.finish_at <= now && finish_session(pool, &candidate, system_user).await? {
+            info!("Scheduler: auto-finished session {} at the end of the day", candidate.session_id);
+        }
+    }
+    Ok(())
+}
+
+/// Finish a session, unless its status or pickup time changed since it was
+/// read. Returns whether it was finished.
+async fn finish_session(
+    pool: &PgPool,
+    candidate: &FinishCandidate,
+    system_user: Uuid,
+) -> anyhow::Result<bool> {
     let result = sqlx::query!(
         r#"
         UPDATE order_sessions
         SET status     = $1,
             updated_at = NOW(),
             updated_by = $2
-        WHERE status = $3
-          AND pickup_time IS NOT NULL
-          AND pickup_time <= NOW()
+        WHERE id = $3
+          AND status = $4
+          AND COALESCE(pickup_time, end_date) = $5
         "#,
         OrderSessionStatus::Finished.as_i16(),
         system_user,
+        candidate.session_id,
         OrderSessionStatus::Confirmed.as_i16(),
+        candidate.day_of,
     )
     .execute(pool)
     .await?;
-
-    if result.rows_affected() > 0 {
-        info!(
-            "Scheduler: auto-finished {} session(s) after pickup_time",
-            result.rows_affected()
-        );
-    }
-
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
+
 #[cfg(test)]
 mod tests;

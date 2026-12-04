@@ -42,6 +42,7 @@ use crate::{
         },
         menu_scan::service::MenuScanService,
         email::EmailService,
+        live::LiveEvents,
         sms::OvhSmsClient,
     }
 };
@@ -84,6 +85,8 @@ pub struct AppState {
     /// `/api/incoming-sms`. Separate from `notification_secret`, which never
     /// leaves the server. `None` disables the endpoint.
     pub incoming_sms_token: Option<String>,
+    /// Changes pushed to open pages. Fed by the listener started in `main`.
+    pub live: LiveEvents,
 }
 
 impl AppState {
@@ -150,5 +153,6 @@ pub fn build_state(
         notification_secret,
         sms_client,
         incoming_sms_token: None,
+        live: LiveEvents::new(),
     }
 }

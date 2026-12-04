@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE order_sessions\n            SET start_date  = COALESCE($1, start_date),\n                end_date    = COALESCE($2, end_date),\n                pickup_time = CASE WHEN $3::bool THEN $4 ELSE pickup_time END,\n                allow_late  = COALESCE($5, allow_late),\n                updated_at  = NOW(),\n                updated_by  = $7\n            WHERE id = $6\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
+  "query": "\n            UPDATE order_sessions\n            SET start_date  = COALESCE($1, start_date),\n                end_date    = COALESCE($2, end_date),\n                pickup_time = CASE WHEN $3::bool THEN $4 ELSE pickup_time END,\n                allow_late  = COALESCE($5, allow_late),\n                updated_at  = NOW(),\n                updated_by  = $7\n            WHERE id = $6\n              AND status <> ALL($8)\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
   "describe": {
     "columns": [
       {
@@ -67,7 +67,8 @@
         "Timestamptz",
         "Bool",
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Int2Array"
       ]
     },
     "nullable": [
@@ -84,5 +85,5 @@
       false
     ]
   },
-  "hash": "c5ae0a371aaf3a1e5fe7b607269943bbeab5bad6bdc3d819ccaab3eed4cbe2ee"
+  "hash": "7eac6820394339d9bf794dacb24306220aeb9c4a6491daf9c564353ca42d6249"
 }

@@ -1,5 +1,5 @@
-use anyhow::Result;
-use sqlx::PgPool;
+use anyhow::{bail, Result};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -374,43 +374,85 @@ impl OrderRepository {
         Ok(sessions)
     }
 
-    /// Count the number of orders in a session.
-    pub async fn count_orders_in_session(&self, session_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar!(
-            r#"SELECT COUNT(*) as "count!" FROM orders WHERE session_id = $1"#,
+    /// Lock a session row until the end of the transaction and return its
+    /// current status (`None` if it doesn't exist).
+    ///
+    /// Everything that changes the orders of a session must take this lock
+    /// first and re-check the status: it serialises these changes with each
+    /// other and with status transitions (e.g. no order can slip in after the
+    /// session was closed and its SMS written).
+    async fn lock_session(
+        conn: &mut PgConnection,
+        session_id: Uuid,
+    ) -> Result<Option<OrderSessionStatus>> {
+        let status = sqlx::query_scalar!(
+            r#"SELECT status as "status: OrderSessionStatus" FROM order_sessions WHERE id = $1 FOR UPDATE"#,
             session_id,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(conn)
         .await?;
-        Ok(count)
+        Ok(status)
     }
 
-    /// Move an order to a different session (updates session_id on the order).
+    /// Lock a session and fail unless it is accepting orders.
+    async fn lock_open_session(conn: &mut PgConnection, session_id: Uuid) -> Result<()> {
+        match Self::lock_session(conn, session_id).await? {
+            Some(status) if status.is_accepting_orders() => Ok(()),
+            Some(status) => bail!("The session is not accepting changes to orders anymore (status: '{status}')"),
+            None => bail!("The session no longer exists"),
+        }
+    }
+
+    /// Delete a session if it has no orders left. The session must be locked.
+    async fn delete_locked_session_if_empty(
+        conn: &mut PgConnection,
+        session_id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"
+            DELETE FROM order_sessions
+            WHERE id = $1
+              AND NOT EXISTS (SELECT 1 FROM orders WHERE session_id = $1)
+            "#,
+            session_id,
+        )
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Move an order between two Open sessions, deleting the old session if it
+    /// is now empty. Returns whether the old session was deleted.
     pub async fn move_order_to_session(
         &self,
         order_id: Uuid,
+        old_session_id: Uuid,
         new_session_id: Uuid,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+
+        // Always lock in the same order so that opposite moves can't deadlock
+        let mut session_ids = [old_session_id, new_session_id];
+        session_ids.sort();
+        for id in session_ids {
+            Self::lock_open_session(&mut tx, id).await?;
+        }
+
         let result = sqlx::query!(
-            "UPDATE orders SET session_id = $1 WHERE id = $2",
+            "UPDATE orders SET session_id = $1 WHERE id = $2 AND session_id = $3",
             new_session_id,
             order_id,
+            old_session_id,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
-    }
+        if result.rows_affected() == 0 {
+            bail!("The order was just moved or deleted");
+        }
 
-    /// Delete a session unconditionally (used for auto-cleanup of empty sessions).
-    /// Unlike `delete_session`, this does not check the status.
-    pub async fn delete_session_unconditionally(&self, session_id: Uuid) -> Result<bool> {
-        let result = sqlx::query!(
-            "DELETE FROM order_sessions WHERE id = $1",
-            session_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let session_deleted = Self::delete_locked_session_if_empty(&mut tx, old_session_id).await?;
+        tx.commit().await?;
+        Ok(session_deleted)
     }
 
     /// List all orders placed by a specific user across all open sessions for a restaurant.
@@ -452,6 +494,7 @@ impl OrderRepository {
     }
 
     /// Update mutable fields on an order session (start_date, end_date, allow_late).
+    /// Returns `None` if the session doesn't exist or is Cancelled/Finished.
     pub async fn update_session(
         &self,
         request: UpdateOrderSessionRequest,
@@ -468,6 +511,7 @@ impl OrderRepository {
                 updated_at  = NOW(),
                 updated_by  = $7
             WHERE id = $6
+              AND status <> ALL($8)
             RETURNING
                 id,
                 restaurant_id,
@@ -488,6 +532,7 @@ impl OrderRepository {
             request.allow_late,
             request.id,
             user_id,
+            &[OrderSessionStatus::Cancelled.as_i16(), OrderSessionStatus::Finished.as_i16()],
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -495,13 +540,17 @@ impl OrderRepository {
         Ok(row.map(|r| self.session_row_to_domain(r, vec![])))
     }
 
-    /// Transition a session to a new status. Returns the updated session.
+    /// Transition a session to a new status if its current status is one of
+    /// `from`. Returns the updated session, or `None` if the status no longer
+    /// allows it (so only one of several concurrent transitions can win).
     pub async fn set_session_status(
         &self,
         session_id: Uuid,
+        from: &[OrderSessionStatus],
         new_status: OrderSessionStatus,
         user_id: Uuid,
     ) -> Result<Option<OrderSession>> {
+        let from: Vec<i16> = from.iter().map(|s| s.as_i16()).collect();
         let row = sqlx::query_as!(
             OrderSessionRow,
             r#"
@@ -510,6 +559,7 @@ impl OrderRepository {
                 updated_at = NOW(),
                 updated_by = $3
             WHERE id = $2
+              AND status = ANY($4)
             RETURNING
                 id,
                 restaurant_id,
@@ -526,6 +576,7 @@ impl OrderRepository {
             new_status.as_i16(),
             session_id,
             user_id,
+            &from,
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -546,6 +597,7 @@ impl OrderRepository {
     /// Create an order with its items in a single transaction.
     /// `total_price_cents` must be pre-computed by the caller (service layer).
     /// `restaurant_id` is passed through from the service (not stored in orders table).
+    /// Fails if the session is no longer Open.
     pub async fn create_order(
         &self,
         restaurant_id: Uuid,
@@ -556,6 +608,7 @@ impl OrderRepository {
         items: &[CreateOrderItem],
     ) -> Result<Order> {
         let mut tx = self.pool.begin().await?;
+        Self::lock_open_session(&mut tx, session_id).await?;
 
         let order_row = sqlx::query_as!(
             OrderRow,
@@ -596,7 +649,7 @@ impl OrderRepository {
                 WITH inserted AS (
                     INSERT INTO order_items (order_id, item_id, slot_id, notes)
                     VALUES ($1, $2, $3, $4)
-                    RETURNING id, order_id, item_id, slot_id, notes
+                    RETURNING id, order_id, item_id, slot_id, notes, paid_at
                 )
                 SELECT
                     ins.id,
@@ -607,7 +660,8 @@ impl OrderRepository {
                     ins.slot_id,
                     ofs.label as "slot_label?",
                     ofs.slot_group as "slot_group?",
-                    ins.notes
+                    ins.notes,
+                    ins.paid_at
                 FROM inserted ins
                 JOIN items it ON it.id = ins.item_id
                 LEFT JOIN offer_slots ofs ON ofs.id = ins.slot_id
@@ -732,12 +786,89 @@ impl OrderRepository {
         Ok(summaries)
     }
 
-    /// Delete an order (cascades to order items).
-    pub async fn delete_order(&self, id: Uuid) -> Result<bool> {
-        let result = sqlx::query!("DELETE FROM orders WHERE id = $1", id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
+    /// Delete an order (cascades to order items) from an Open session, and the
+    /// session itself if it is now empty.
+    /// Returns `(order_deleted, session_deleted)`.
+    pub async fn delete_order(&self, id: Uuid, session_id: Uuid) -> Result<(bool, bool)> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_open_session(&mut tx, session_id).await?;
+
+        let result = sqlx::query!(
+            "DELETE FROM orders WHERE id = $1 AND session_id = $2",
+            id,
+            session_id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok((false, false));
+        }
+
+        let session_deleted = Self::delete_locked_session_if_empty(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok((true, session_deleted))
+    }
+
+    /// Mark items of a session as paid or unpaid (all or nothing).
+    ///
+    /// Offer orders have a single price, so selecting any of their items
+    /// applies to the whole order. Items already paid keep their `paid_at`.
+    pub async fn set_items_paid(
+        &self,
+        session_id: Uuid,
+        order_item_ids: &[Uuid],
+        paid: bool,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        match Self::lock_session(&mut tx, session_id).await? {
+            None => bail!("Session not found"),
+            Some(OrderSessionStatus::Cancelled) => {
+                bail!("Cannot record payments for a cancelled session")
+            }
+            Some(_) => {}
+        }
+
+        let unique_ids: std::collections::HashSet<Uuid> = order_item_ids.iter().copied().collect();
+        let found = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) as "count!"
+            FROM order_items oi
+            JOIN orders o ON o.id = oi.order_id
+            WHERE o.session_id = $1 AND oi.id = ANY($2)
+            "#,
+            session_id,
+            order_item_ids,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if found as usize != unique_ids.len() {
+            bail!("Some items are no longer part of this session. Please reload the page.");
+        }
+
+        sqlx::query!(
+            r#"
+            UPDATE order_items oi
+            SET paid_at = CASE WHEN $3::bool THEN COALESCE(oi.paid_at, NOW()) END
+            FROM orders o
+            WHERE o.id = oi.order_id
+              AND o.session_id = $1
+              AND (
+                    oi.id = ANY($2)
+                 OR (o.offer_id IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM order_items sel
+                        WHERE sel.order_id = o.id AND sel.id = ANY($2)
+                    ))
+              )
+            "#,
+            session_id,
+            order_item_ids,
+            paid,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
     }
 
     // ==================== ORDER SETTINGS OPERATIONS ====================
@@ -949,7 +1080,8 @@ impl OrderRepository {
                 oi.slot_id,
                 ofs.label as "slot_label?",
                 ofs.slot_group as "slot_group?",
-                oi.notes
+                oi.notes,
+                oi.paid_at
             FROM order_items oi
             JOIN items it ON it.id = oi.item_id
             LEFT JOIN offer_slots ofs ON ofs.id = oi.slot_id
@@ -987,7 +1119,8 @@ impl OrderRepository {
                 oi.slot_id,
                 ofs.label as "slot_label?",
                 ofs.slot_group as "slot_group?",
-                oi.notes
+                oi.notes,
+                oi.paid_at
             FROM order_items oi
             JOIN items it ON it.id = oi.item_id
             LEFT JOIN offer_slots ofs ON ofs.id = oi.slot_id
@@ -1111,6 +1244,7 @@ impl OrderRepository {
             slot_label: row.slot_label,
             slot_group: row.slot_group,
             notes: row.notes,
+            paid_at: row.paid_at,
         }
     }
 

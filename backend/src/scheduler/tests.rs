@@ -333,3 +333,93 @@ async fn shortcut_is_told_not_to_send_once_fallback_claimed(pool: PgPool) {
     sqlx::query("UPDATE notification_events SET fallback_attempts = 1").execute(&pool).await.unwrap();
     assert_eq!(verify(router).await, json!(false));
 }
+
+// ─── End-of-day auto-finish ───────────────────────────────────────────────
+
+fn utc(s: &str) -> chrono::DateTime<chrono::Utc> {
+    s.parse().unwrap()
+}
+
+#[test]
+fn end_of_day_is_local_midnight() {
+    use chrono_tz::{Africa::Cairo, Europe::Paris, UTC};
+    let cases = [
+        (Paris, "2026-12-04T11:15:00Z", "2026-12-04T23:00:00Z"), // winter, UTC+1
+        (Paris, "2026-07-01T10:15:00Z", "2026-07-01T22:00:00Z"), // summer, UTC+2
+        (Paris, "2026-07-01T22:30:00Z", "2026-07-02T22:00:00Z"), // already July 2 in Paris
+        (Paris, "2026-10-25T00:30:00Z", "2026-10-25T23:00:00Z"), // clocks go back that day
+        (Paris, "2026-03-29T00:30:00Z", "2026-03-29T22:00:00Z"), // clocks go forward that day
+        (Cairo, "2024-04-25T10:00:00Z", "2024-04-25T22:00:00Z"), // midnight is skipped: day starts at 01:00
+        (UTC, "2026-12-04T11:15:00Z", "2026-12-05T00:00:00Z"),
+    ];
+    for (tz, at, expected) in cases {
+        assert_eq!(super::end_of_day(utc(at), tz), utc(expected), "{tz} {at}");
+    }
+}
+
+async fn set_times(pool: &PgPool, id: Uuid, pickup: Option<chrono::DateTime<chrono::Utc>>, end: chrono::DateTime<chrono::Utc>) {
+    sqlx::query("UPDATE order_sessions SET pickup_time = $2, end_date = $3, start_date = $3 - INTERVAL '1 hour' WHERE id = $1")
+        .bind(id)
+        .bind(pickup)
+        .bind(end)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test]
+async fn confirmed_session_stays_active_until_the_end_of_the_day(pool: PgPool) {
+    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let now = chrono::Utc::now();
+
+    // Pickup just passed (no settings row: UTC day)
+    set_times(&pool, id, Some(now), now).await;
+    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
+
+    // ...and the scheduler doesn't spin until midnight
+    let until_midnight = super::end_of_day(now, chrono_tz::UTC) - now;
+    if until_midnight > chrono::Duration::minutes(1) {
+        assert!(super::compute_next_wake(&pool).await.unwrap().as_secs() > 30);
+    }
+
+    // Pickup was yesterday
+    let yesterday = now - chrono::Duration::days(1);
+    set_times(&pool, id, Some(yesterday), yesterday).await;
+    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Finished.as_i16());
+}
+
+#[sqlx::test]
+async fn session_without_pickup_time_finishes_after_its_closing_day(pool: PgPool) {
+    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let now = chrono::Utc::now();
+
+    set_times(&pool, id, None, now).await;
+    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
+
+    set_times(&pool, id, None, now - chrono::Duration::days(1)).await;
+    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Finished.as_i16());
+}
+
+#[sqlx::test]
+async fn auto_finish_ignores_sessions_changed_since_they_were_read(pool: PgPool) {
+    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let now = chrono::Utc::now();
+    let yesterday = now - chrono::Duration::days(1);
+    set_times(&pool, id, Some(yesterday), yesterday).await;
+    let candidate = super::finish_candidates(&pool).await.unwrap().remove(0);
+
+    // Pickup moved to tomorrow in the meantime
+    set_times(&pool, id, Some(now + chrono::Duration::days(1)), now).await;
+    assert!(!super::finish_session(&pool, &candidate, user_id).await.unwrap());
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
+
+    // Cancelled in the meantime
+    set_times(&pool, id, Some(yesterday), yesterday).await;
+    sqlx::query("UPDATE order_sessions SET status = 2").execute(&pool).await.unwrap();
+    assert!(!super::finish_session(&pool, &candidate, user_id).await.unwrap());
+    assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Cancelled.as_i16());
+}

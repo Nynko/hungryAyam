@@ -29,9 +29,13 @@ use crate::features::order::{
 ///
 /// Mirrors the frontend's `aggregatedRegularItems` + `aggregatedOfferGroups`
 /// logic exactly so that the UI, email, and SMS all show the same data.
+///
+/// With `unpaid_only`, items already marked as paid are left out (UI only: the
+/// restaurant always gets the full order).
 pub async fn aggregate_session_summary(
     pool: &PgPool,
     session_id: Uuid,
+    unpaid_only: bool,
 ) -> Result<SessionOrderSummary> {
     // Fetch all order items in one query
     let rows = sqlx::query!(
@@ -52,9 +56,11 @@ pub async fn aggregate_session_summary(
         LEFT JOIN offer_slots ofs ON ofs.id = oi.slot_id
         LEFT JOIN offers off ON off.id = o.offer_id
         WHERE o.session_id = $1
+          AND (NOT $2::bool OR oi.paid_at IS NULL)
         ORDER BY o.created_at, o.id, ofs.position, oi.id
         "#,
         session_id,
+        unpaid_only,
     )
     .fetch_all(pool)
     .await?;
@@ -194,6 +200,10 @@ pub async fn aggregate_session_summary(
     offer_groups.sort_by(|a, b| a.offer_title.cmp(&b.offer_title));
 
     Ok(SessionOrderSummary { regular_items, offer_groups })
+}
+
+fn session_changed() -> anyhow::Error {
+    anyhow!("The session was just changed by someone else. Please reload the page.")
 }
 
 #[derive(Clone)]
@@ -373,14 +383,12 @@ impl OrderService {
             ));
         }
 
-        self.repository
-            .move_order_to_session(order_id, new_session_id)
+        // Re-checks both sessions under lock, and deletes the old one if empty
+        let session_deleted = self
+            .repository
+            .move_order_to_session(order_id, old_session_id, new_session_id)
             .await?;
-
-        // Auto-delete old session if it is now empty
-        let remaining = self.repository.count_orders_in_session(old_session_id).await?;
-        if remaining == 0 {
-            let _ = self.repository.delete_session_unconditionally(old_session_id).await;
+        if session_deleted {
             self.scheduler_notify.notify_one();
         }
 
@@ -450,10 +458,14 @@ impl OrderService {
             }
         }
 
-        let result = self.repository.update_session(request, user_id).await?;
-        // Wake the scheduler — end_date or allow_late may have changed.
+        let result = self
+            .repository
+            .update_session(request, user_id)
+            .await?
+            .ok_or_else(session_changed)?;
+        // Wake the scheduler — end_date, pickup_time or allow_late may have changed.
         self.scheduler_notify.notify_one();
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Cancel an order session.
@@ -482,8 +494,19 @@ impl OrderService {
             ));
         }
 
-        let result = self.repository
-            .set_session_status(session_id, OrderSessionStatus::Cancelled, user_id)
+        let result = self
+            .transition(
+                session_id,
+                &[
+                    OrderSessionStatus::Open,
+                    OrderSessionStatus::Closed,
+                    OrderSessionStatus::Requested,
+                    OrderSessionStatus::SmsSent,
+                    OrderSessionStatus::Confirmed,
+                ],
+                OrderSessionStatus::Cancelled,
+                user_id,
+            )
             .await?;
         // Wake the scheduler — it can skip this cancelled session now.
         self.scheduler_notify.notify_one();
@@ -511,8 +534,13 @@ impl OrderService {
             ));
         }
 
-        let result = self.repository
-            .set_session_status(session_id, OrderSessionStatus::Closed, user_id)
+        let result = self
+            .transition(
+                session_id,
+                &[OrderSessionStatus::Open],
+                OrderSessionStatus::Closed,
+                user_id,
+            )
             .await?;
         // Wake the scheduler — it can skip this closed session now.
         self.scheduler_notify.notify_one();
@@ -541,8 +569,13 @@ impl OrderService {
             ));
         }
 
-        self.repository
-            .set_session_status(session_id, OrderSessionStatus::Requested, user_id)
+        self
+            .transition(
+                session_id,
+                &[OrderSessionStatus::Closed],
+                OrderSessionStatus::Requested,
+                user_id,
+            )
             .await
     }
 
@@ -568,8 +601,13 @@ impl OrderService {
             ));
         }
 
-        self.repository
-            .set_session_status(session_id, OrderSessionStatus::SmsSent, user_id)
+        self
+            .transition(
+                session_id,
+                &[OrderSessionStatus::Closed, OrderSessionStatus::Requested],
+                OrderSessionStatus::SmsSent,
+                user_id,
+            )
             .await
     }
 
@@ -600,15 +638,24 @@ impl OrderService {
             ));
         }
 
-        self.repository
-            .set_session_status(session_id, OrderSessionStatus::Confirmed, user_id)
+        self
+            .transition(
+                session_id,
+                &[
+                    OrderSessionStatus::Closed,
+                    OrderSessionStatus::Requested,
+                    OrderSessionStatus::SmsSent,
+                ],
+                OrderSessionStatus::Confirmed,
+                user_id,
+            )
             .await
     }
 
     /// Mark a session as finished (food picked up / delivered).
     ///
     /// Transitions from Confirmed → Finished.
-    /// This can also be triggered automatically by the scheduler after pickup_time.
+    /// The scheduler also does this automatically at the end of the pickup day.
     pub async fn finish_session(
         &self,
         session_id: Uuid,
@@ -627,8 +674,13 @@ impl OrderService {
             ));
         }
 
-        self.repository
-            .set_session_status(session_id, OrderSessionStatus::Finished, user_id)
+        self
+            .transition(
+                session_id,
+                &[OrderSessionStatus::Confirmed],
+                OrderSessionStatus::Finished,
+                user_id,
+            )
             .await
     }
 
@@ -653,8 +705,13 @@ impl OrderService {
             ));
         }
 
-        let result = self.repository
-            .set_session_status(session_id, OrderSessionStatus::Open, user_id)
+        let result = self
+            .transition(
+                session_id,
+                &[OrderSessionStatus::Closed],
+                OrderSessionStatus::Open,
+                user_id,
+            )
             .await?;
         // Wake the scheduler — a reopened session may need auto-close tracking.
         self.scheduler_notify.notify_one();
@@ -857,18 +914,29 @@ impl OrderService {
             ));
         }
 
-        let deleted = self.repository.delete_order(order_id).await?;
-
-        // Auto-delete the session if it is now empty
-        if deleted {
-            let remaining = self.repository.count_orders_in_session(session_id).await?;
-            if remaining == 0 {
-                let _ = self.repository.delete_session_unconditionally(session_id).await;
-                self.scheduler_notify.notify_one();
-            }
+        // Re-checks the session under lock, and deletes it if it is now empty
+        let (deleted, session_deleted) = self.repository.delete_order(order_id, session_id).await?;
+        if session_deleted {
+            self.scheduler_notify.notify_one();
         }
 
         Ok(deleted)
+    }
+
+    /// Mark items of a session as paid or unpaid. Returns the session's orders.
+    pub async fn set_items_paid(
+        &self,
+        session_id: Uuid,
+        order_item_ids: &[Uuid],
+        paid: bool,
+    ) -> Result<Vec<Order>> {
+        if order_item_ids.is_empty() {
+            return Err(anyhow!("No items selected"));
+        }
+        self.repository
+            .set_items_paid(session_id, order_item_ids, paid)
+            .await?;
+        self.repository.list_orders_by_session(session_id).await
     }
 
     // ==================== ORDER SETTINGS OPERATIONS ====================
@@ -907,6 +975,23 @@ impl OrderService {
     }
 
     // ==================== PRIVATE HELPERS ====================
+
+    /// Change a session's status, failing if someone else changed it since the
+    /// caller checked it.
+    async fn transition(
+        &self,
+        session_id: Uuid,
+        from: &[OrderSessionStatus],
+        to: OrderSessionStatus,
+        user_id: Uuid,
+    ) -> Result<Option<OrderSession>> {
+        let session = self
+            .repository
+            .set_session_status(session_id, from, to, user_id)
+            .await?
+            .ok_or_else(session_changed)?;
+        Ok(Some(session))
+    }
 
     /// Resolve which session to use for an order.
     ///

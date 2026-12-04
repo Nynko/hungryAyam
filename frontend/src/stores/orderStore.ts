@@ -9,6 +9,7 @@ import type { CreateOrderSession } from "@bindings/CreateOrderSession";
 import type { UpdateOrderSessionRequest } from "@bindings/UpdateOrderSessionRequest";
 import type { CreateOrder } from "@bindings/CreateOrder";
 import type { CreateOrderItem } from "@bindings/CreateOrderItem";
+import type { SetItemsPaidRequest } from "@bindings/SetItemsPaidRequest";
 import type { MoveOrderToSessionRequest } from "@bindings/MoveOrderToSessionRequest";
 import type { RestaurantOrderSettings } from "@bindings/RestaurantOrderSettings";
 import type { UpdateOrderSettingsRequest } from "@bindings/UpdateOrderSettingsRequest";
@@ -176,6 +177,27 @@ function groupOrderItems(items: OrderItem[]): OrderItemGroup[] {
   }
 
   return Array.from(map.values());
+}
+
+/** Whether every item of an order is marked as paid. */
+function isOrderPaid(order: Order): boolean {
+  return order.items.length > 0 && order.items.every((i) => i.paid_at !== null);
+}
+
+/**
+ * Amount of an order already paid, in cents.
+ *
+ * Offer orders have one price, so they are either fully paid or not at all.
+ * Item prices come from the current menu and may have changed since the order
+ * was placed, hence the order's own total when everything is paid, and the cap.
+ */
+function paidCents(order: Order): number {
+  if (isOrderPaid(order)) return order.total_price_cents;
+  if (order.offer_id) return 0;
+  const paid = order.items
+    .filter((i) => i.paid_at !== null)
+    .reduce((sum, i) => sum + i.item_price_cents, 0);
+  return Math.min(paid, order.total_price_cents);
 }
 
 /**
@@ -702,6 +724,39 @@ async function moveOrderToSession(
 }
 
 /**
+ * Mark order items of a session as paid or unpaid.
+ * Returns the session's updated orders.
+ */
+async function setItemsPaid(
+  sessionId: string,
+  orderItemIds: string[],
+  paid: boolean,
+): Promise<Order[] | null> {
+  try {
+    setOrderError(null);
+
+    const request: SetItemsPaidRequest = { order_item_ids: orderItemIds, paid };
+    const res = await fetch(`/api/order-sessions/${sessionId}/paid-items`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+
+    const json: ApiResponse<Order[]> = await res.json();
+    if (!res.ok || !json.success || json.data == null) {
+      throw new Error(json.error ?? `Update payment failed (${res.status})`);
+    }
+
+    return json.data;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    setOrderError(msg);
+    console.error("[orderStore] setItemsPaid failed:", msg);
+    return null;
+  }
+}
+
+/**
  * Fetch all orders placed by the current user across all open sessions for a restaurant.
  */
 async function fetchMyOrdersInOpenSessions(
@@ -929,6 +984,7 @@ export {
   fetchOrder,
   deleteOrder,
   moveOrderToSession,
+  setItemsPaid,
   fetchOrdersForSession,
   fetchOrderSummaries,
   fetchMyOrdersInSession,
@@ -941,5 +997,7 @@ export {
   // ── Helpers ─────────────────────────────────────────────────
   sessionStatusColor,
   groupOrderItems,
+  isOrderPaid,
+  paidCents,
   summarizeOrderItems,
 };

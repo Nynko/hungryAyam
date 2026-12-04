@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM order_sessions\n            WHERE id = $1\n              AND NOT EXISTS (SELECT 1 FROM orders WHERE session_id = $1)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f5c40b4e629436b6da6e3f2bc2d10797215e057736f81acdd7eac98b4802cd4"
+}

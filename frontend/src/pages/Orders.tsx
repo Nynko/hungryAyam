@@ -3,8 +3,9 @@ import {
   createResource,
   Show,
   For,
+  createEffect,
   createMemo,
-  onMount,
+  untrack,
 } from "solid-js";
 import { A } from "@solidjs/router";
 import type { Restaurant } from "@bindings/Restaurant";
@@ -15,14 +16,15 @@ import { Card } from "@/components/Card";
 import { isImageSrc } from "@/lib/imageUrl";
 import ActiveSessionBanner from "@/components/ActiveSessionBanner";
 import SessionChat from "@/components/SessionChat";
-import { isAuthenticated, isAdmin } from "@/stores/authStore";
+import { createLiveSessions, getQuietly } from "@/lib/liveSessions";
+import { isAdmin } from "@/stores/authStore";
 import {
-  fetchSessionsForRestaurant,
-  fetchOpenSessions,
-  fetchSession,
   sessionStatusColor,
   formatPrice,
   groupOrderItems,
+  isOrderPaid,
+  paidCents,
+  setItemsPaid,
   orderError,
   clearOrderError,
   updateSession,
@@ -38,8 +40,8 @@ interface SessionOrderSummary { regular_items: RegularItemSummary[]; offer_group
 
 // ── Data fetchers ─────────────────────────────────────────────────
 
-async function fetchSessionSummary(sessionId: string): Promise<SessionOrderSummary> {
-  const res = await fetch(`/api/order-sessions/${sessionId}/summary`);
+async function fetchSessionSummary(sessionId: string, unpaidOnly: boolean): Promise<SessionOrderSummary> {
+  const res = await fetch(`/api/order-sessions/${sessionId}/summary${unpaidOnly ? "?unpaid_only=true" : ""}`);
   if (!res.ok) throw new Error(`Failed to load summary (${res.status})`);
   const json: ApiResponse<SessionOrderSummary> = await res.json();
   if (!json.success || json.data == null) throw new Error(json.error ?? "Unexpected response");
@@ -79,23 +81,94 @@ function toDatetimeLocal(iso: string): string {
 // Sub-component: expanded session detail (order table)
 // ══════════════════════════════════════════════════════════════════
 
-function SessionOrderList(props: { session: OrderSession }) {
-  const orders = createMemo(() => props.session.orders ?? []);
+const paidStyle = (paid: boolean) =>
+  paid ? { "text-decoration": "line-through", opacity: 0.55 } : {};
+
+function PaidCheckbox(props: {
+  paid: boolean;
+  /** Some, but not all, of the items are paid. */
+  partial?: boolean;
+  disabled: boolean;
+  label: string;
+  onToggle: (paid: boolean) => Promise<void>;
+}) {
+  let input!: HTMLInputElement;
+  const sync = () => {
+    input.checked = props.paid;
+    input.indeterminate = !!props.partial;
+  };
+  createEffect(sync);
+
+  return (
+    <input
+      ref={input}
+      type="checkbox"
+      aria-label={props.label}
+      title={props.label}
+      disabled={props.disabled}
+      onChange={async () => {
+        await props.onToggle(input.checked);
+        // Show what was really saved, e.g. undo the tick if saving failed
+        sync();
+      }}
+    />
+  );
+}
+
+function SessionOrderList(props: {
+  session: OrderSession;
+  /** Reload the session after changing it. */
+  refresh: () => Promise<void>;
+  active?: boolean;
+}) {
+  const orders = () => props.session.orders;
+
   const totalRevenue = createMemo(() =>
     orders().reduce((sum, o) => sum + o.total_price_cents, 0),
   );
-
-  // Refetch summary whenever order count changes (new order placed / removed)
-  const [summary] = createResource(
-    () => `${props.session.id}:${orders().length}`,
-    () => fetchSessionSummary(props.session.id),
+  const totalPaid = createMemo(() =>
+    orders().reduce((sum, o) => sum + paidCents(o), 0),
   );
 
-  const regularItems = () => summary()?.regular_items ?? [];
-  const offerGroups = () => summary()?.offer_groups ?? [];
+  // ── Paid items ──────────────────────────────────────────────────
+  const [saving, setSaving] = createSignal(false);
+  const locked = () => saving() || props.session.status === "Cancelled";
+
+  const setPaid = async (itemIds: string[], paid: boolean) => {
+    if (saving()) return;
+    setSaving(true);
+    await setItemsPaid(props.session.id, itemIds, paid);
+    // Also after a failure: the orders may have changed in the meantime
+    await props.refresh();
+    setSaving(false);
+  };
+
+  // ── Aggregated summary ──────────────────────────────────────────
+  const [unpaidOnly, setUnpaidOnly] = createSignal(false);
+
+  // Refetch whenever the view, the orders or the payments change
+  const [summary] = createResource(
+    () =>
+      [
+        unpaidOnly(),
+        ...orders().flatMap((o) => o.items.map((i) => `${i.id}:${i.paid_at !== null}`)),
+      ].join(),
+    async () => {
+      const view = unpaidOnly();
+      return { unpaidOnly: view, ...(await fetchSessionSummary(props.session.id, view)) };
+    },
+  );
+  // Keep showing the previous summary while the next one loads
+  const shown = () => (summary.error ? undefined : summary.latest);
+
+  const regularItems = () => shown()?.regular_items ?? [];
+  const offerGroups = () => shown()?.offer_groups ?? [];
 
   return (
     <div class="mt-3">
+      <Show when={props.active && orders().length > 0}>
+        <p class="is-size-7 has-text-weight-semibold mb-1">Orders ({orders().length})</p>
+      </Show>
       <Show
         when={orders().length > 0}
         fallback={
@@ -112,10 +185,21 @@ function SessionOrderList(props: { session: OrderSession }) {
           <span class="tag is-light">
             Total: €{formatPrice(totalRevenue())}
           </span>
+          <Show when={totalPaid() > 0}>
+            <span class="tag is-success is-light">
+              Paid: €{formatPrice(totalPaid())}
+            </span>
+            <span class="tag is-warning is-light">
+              Left to pay: €{formatPrice(totalRevenue() - totalPaid())}
+            </span>
+          </Show>
         </div>
 
         {/* ── Aggregated command for the restaurant ────────────── */}
-        <Show when={regularItems().length > 0 || offerGroups().length > 0}>
+        <Show when={summary.error}>
+          <p class="has-text-danger is-size-7 mb-4">Could not load the full command.</p>
+        </Show>
+        <Show when={shown()}>
           <div
             class="box mb-4 p-3"
             style={{
@@ -123,9 +207,36 @@ function SessionOrderList(props: { session: OrderSession }) {
               "border-left": "4px solid hsl(204, 86%, 53%)",
             }}
           >
-            <p class="has-text-weight-bold is-size-7 mb-2">
-              🧾 Full command to send
-            </p>
+            <div
+              class="is-flex is-justify-content-space-between is-align-items-center is-flex-wrap-wrap mb-2"
+              style={{ gap: "0.5rem" }}
+            >
+              <p class="has-text-weight-bold is-size-7">
+                {shown()!.unpaidOnly ? "💶 Left to pay" : "🧾 Full command to send"}
+              </p>
+              <div class="buttons has-addons are-small mb-0">
+                <button
+                  class="button mb-0"
+                  classList={{ "is-info is-selected": !unpaidOnly() }}
+                  aria-pressed={!unpaidOnly()}
+                  onClick={() => setUnpaidOnly(false)}
+                >
+                  Show all
+                </button>
+                <button
+                  class="button mb-0"
+                  classList={{ "is-info is-selected": unpaidOnly() }}
+                  aria-pressed={unpaidOnly()}
+                  onClick={() => setUnpaidOnly(true)}
+                >
+                  Show unpaid
+                </button>
+              </div>
+            </div>
+
+            <Show when={shown()!.unpaidOnly && regularItems().length === 0 && offerGroups().length === 0}>
+              <p class="is-size-7">✅ Everything is paid</p>
+            </Show>
 
             {/* Regular items */}
             <Show when={regularItems().length > 0}>
@@ -189,6 +300,7 @@ function SessionOrderList(props: { session: OrderSession }) {
                 <th>Items</th>
                 <th>Total</th>
                 <th>Placed</th>
+                <th>Paid</th>
               </tr>
             </thead>
             <tbody>
@@ -206,29 +318,65 @@ function SessionOrderList(props: { session: OrderSession }) {
                         when={order.items.length > 0}
                         fallback={<span class="has-text-grey">—</span>}
                       >
-                        <For each={groupOrderItems(order.items)}>
-                          {(group, idx) => (
-                            <>
-                              <Show when={idx() > 0}>
-                                <span class="has-text-grey mx-1">–</span>
-                              </Show>
-                              <span class="has-text-weight-medium">
-                                {group.quantity}x {group.itemName}
-                              </span>
-                              <Show when={group.notes.length > 0}>
-                                <span class="has-text-grey is-italic ml-1">
-                                  ({group.notes.join(", ")})
-                                </span>
-                              </Show>
-                            </>
-                          )}
-                        </For>
+                        <Show
+                          when={order.offer_id}
+                          fallback={
+                            <For each={order.items}>
+                              {(item) => (
+                                <label class="is-flex is-align-items-center" style={{ gap: "0.4rem" }}>
+                                  <PaidCheckbox
+                                    paid={item.paid_at !== null}
+                                    disabled={locked()}
+                                    label={`${item.item_name} paid (${order.user_name})`}
+                                    onToggle={(paid) => setPaid([item.id], paid)}
+                                  />
+                                  <span style={paidStyle(item.paid_at !== null)}>
+                                    <span class="has-text-weight-medium">{item.item_name}</span>
+                                    <Show when={item.notes}>
+                                      <span class="has-text-grey is-italic ml-1">({item.notes})</span>
+                                    </Show>
+                                  </span>
+                                </label>
+                              )}
+                            </For>
+                          }
+                        >
+                          {/* An offer has one price: it is paid as a whole (last column) */}
+                          <span style={paidStyle(isOrderPaid(order))}>
+                            <For each={groupOrderItems(order.items)}>
+                              {(group, idx) => (
+                                <>
+                                  <Show when={idx() > 0}>
+                                    <span class="has-text-grey mx-1">–</span>
+                                  </Show>
+                                  <span class="has-text-weight-medium">
+                                    {group.quantity}x {group.itemName}
+                                  </span>
+                                  <Show when={group.notes.length > 0}>
+                                    <span class="has-text-grey is-italic ml-1">
+                                      ({group.notes.join(", ")})
+                                    </span>
+                                  </Show>
+                                </>
+                              )}
+                            </For>
+                          </span>
+                        </Show>
                       </Show>
                     </td>
                     <td class="has-text-weight-bold">
                       €{formatPrice(order.total_price_cents)}
                     </td>
                     <td>{fmtDate(order.created_at)}</td>
+                    <td>
+                      <PaidCheckbox
+                        paid={isOrderPaid(order)}
+                        partial={!isOrderPaid(order) && order.items.some((i) => i.paid_at !== null)}
+                        disabled={locked() || order.items.length === 0}
+                        label={`Whole order paid (${order.user_name})`}
+                        onToggle={(paid) => setPaid(order.items.map((i) => i.id), paid)}
+                      />
+                    </td>
                   </tr>
                 )}
               </For>
@@ -247,10 +395,8 @@ function SessionOrderList(props: { session: OrderSession }) {
 function ActiveSessionCard(props: {
   session: OrderSession;
   restaurant: Restaurant;
-  onChanged: () => void;
+  refresh: () => Promise<void>;
 }) {
-  const orderCount = createMemo(() => props.session.orders?.length ?? 0);
-
   return (
     <Card class="mb-4">
       <div class="card-content">
@@ -311,7 +457,7 @@ function ActiveSessionCard(props: {
           session={props.session}
           restaurantId={props.restaurant.id}
           smsEnabled={props.restaurant.sms_enabled}
-          onSessionChanged={props.onChanged}
+          onSessionChanged={props.refresh}
         />
 
         {/* Chat with the restaurant (order SMS + replies), once the order was sent */}
@@ -324,16 +470,7 @@ function ActiveSessionCard(props: {
         </Show>
 
         {/* Orders — always shown: there are only a few active sessions */}
-        <Show when={orderCount() > 0}>
-          <p class="is-size-7 has-text-weight-semibold mb-1">Orders ({orderCount()})</p>
-          <SessionOrderList session={props.session} />
-        </Show>
-
-        <Show when={orderCount() === 0}>
-          <p class="has-text-grey is-size-7 is-italic">
-            No orders placed yet.
-          </p>
-        </Show>
+        <SessionOrderList session={props.session} refresh={props.refresh} active />
       </div>
     </Card>
   );
@@ -344,28 +481,21 @@ function ActiveSessionCard(props: {
 // ══════════════════════════════════════════════════════════════════
 
 function RestaurantHistory(props: { restaurant: Restaurant }) {
-  const [sessions, setSessions] = createSignal<OrderSession[]>([]);
-  const [loading, setLoading] = createSignal(false);
-  const [loaded, setLoaded] = createSignal(false);
+  // Loaded when first expanded, then kept up to date
+  const { sessions, status, refresh } = createLiveSessions({
+    loadAll: async () =>
+      (await getQuietly<OrderSession[]>(`/api/restaurants/${props.restaurant.id}/order-sessions`)) ?? [],
+    includes: (s) => s.restaurant_id === props.restaurant.id,
+    compare: (a, b) => b.created_at.localeCompare(a.created_at),
+  });
   const [expanded, setExpanded] = createSignal(false);
   const [expandedSessionId, setExpandedSessionId] = createSignal<
     string | null
   >(null);
   const [statusFilter, setStatusFilter] = createSignal<StatusFilter>("all");
 
-  const load = async () => {
-    if (loaded()) return;
-    setLoading(true);
-    const result = await fetchSessionsForRestaurant(props.restaurant.id);
-    setSessions(result);
-    setLoaded(true);
-    setLoading(false);
-  };
-
-  const toggle = async () => {
-    if (!expanded()) {
-      await load();
-    }
+  const toggle = () => {
+    if (!expanded() && status() !== "ready") refresh();
     setExpanded(!expanded());
   };
 
@@ -450,14 +580,18 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
       <Show when={expanded()}>
         <div class="card-content">
           {/* Loading */}
-          <Show when={loading()}>
+          <Show when={status() === "loading"}>
             <div class="has-text-centered py-4">
               <progress class="progress is-primary is-small" max="100" />
               <p class="has-text-grey mt-2 is-size-7">Loading sessions…</p>
             </div>
           </Show>
 
-          <Show when={loaded() && !loading()}>
+          <Show when={status() === "failed"}>
+            <p class="has-text-danger is-size-7">Could not load the sessions.</p>
+          </Show>
+
+          <Show when={status() === "ready"}>
             {/* No sessions */}
             <Show when={sessions().length === 0}>
               <div class="has-text-centered py-4">
@@ -542,13 +676,10 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
                     const [pickupInput, setPickupInput] = createSignal("");
                     const [pickupSaving, setPickupSaving] = createSignal(false);
                     const [pickupError, setPickupError] = createSignal<string | null>(null);
-                    const [localPickupTime, setLocalPickupTime] = createSignal(
-                      session.pickup_time ?? null,
-                    );
 
                     const startEditPickup = (e: MouseEvent) => {
                       e.stopPropagation();
-                      const pt = localPickupTime();
+                      const pt = session.pickup_time;
                       if (pt) {
                         const d = new Date(pt);
                         const pad = (n: number) => String(n).padStart(2, "0");
@@ -585,7 +716,7 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
                       });
                       setPickupSaving(false);
                       if (result) {
-                        setLocalPickupTime(result.pickup_time ?? null);
+                        await refresh(session.id);
                         setEditingPickup(false);
                       }
                     };
@@ -638,9 +769,9 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
                                 Late OK
                               </span>
                             </Show>
-                            <Show when={localPickupTime()}>
+                            <Show when={session.pickup_time}>
                               <span class="is-size-7 has-text-grey">
-                                🕐 Pickup: {new Date(localPickupTime()!).toLocaleString(undefined, { timeStyle: "short", dateStyle: "short" })}
+                                🕐 Pickup: {new Date(session.pickup_time!).toLocaleString(undefined, { timeStyle: "short", dateStyle: "short" })}
                               </span>
                             </Show>
                           </div>
@@ -676,7 +807,7 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
                                   <>
                                     <span class="is-size-7">
                                       <Show
-                                        when={localPickupTime()}
+                                        when={session.pickup_time}
                                         fallback={<span class="has-text-grey-light">not set</span>}
                                       >
                                         {(pt) => new Date(pt()).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}
@@ -724,7 +855,7 @@ function RestaurantHistory(props: { restaurant: Restaurant }) {
                               </Show>
                             </div>
                           </Show>
-                          <SessionOrderList session={session} />
+                          <SessionOrderList session={session} refresh={() => refresh(session.id)} />
                         </Show>
                       </div>
                     );
@@ -747,55 +878,29 @@ export default function Orders() {
   const [restaurants] = createResource(fetchRestaurants);
 
   // ── Active sessions across all restaurants ──────────────────────
-  const [activeSessions, setActiveSessions] = createSignal<
-    { restaurant: Restaurant; session: OrderSession }[]
-  >([]);
-  const [activeLoading, setActiveLoading] = createSignal(false);
-  const [activeLoaded, setActiveLoaded] = createSignal(false);
-  const [refreshKey, setRefreshKey] = createSignal(0);
-
-  /**
-   * Fetch all non-terminal sessions for every restaurant in parallel,
-   * then load each session's full data (with orders) individually.
-   */
-  const loadActiveSessions = async (restaurantList: Restaurant[]) => {
-    setActiveLoading(true);
-
-    const pairs: { restaurant: Restaurant; session: OrderSession }[] = [];
-
-    await Promise.all(
-      restaurantList.map(async (r) => {
-        const sessions = await fetchOpenSessions(r.id);
-        const fullSessions = await Promise.all(
-          sessions.map((s) => fetchSession(s.id)),
-        );
-        for (const full of fullSessions) {
-          if (full) pairs.push({ restaurant: r, session: full });
-        }
-      }),
-    );
-
-    setActiveSessions(pairs);
-    setActiveLoading(false);
-    setActiveLoaded(true);
-  };
-
-  // When restaurants finish loading, fetch all active sessions
-  createMemo(() => {
-    const list = restaurants();
-    if (list && list.length > 0) {
-      loadActiveSessions(list);
-    }
+  const { sessions: activeSessions, status: activeStatus, refresh } = createLiveSessions({
+    loadAll: async () => {
+      const perRestaurant = await Promise.all(
+        (restaurants() ?? []).map((r) =>
+          getQuietly<OrderSession[]>(`/api/restaurants/${r.id}/order-sessions/open`),
+        ),
+      );
+      // The list comes without orders: load each session in full
+      const full = await Promise.all(
+        perRestaurant
+          .flatMap((list) => list ?? [])
+          .map((s) => getQuietly<OrderSession>(`/api/order-sessions/${s.id}`)),
+      );
+      return full.filter((s) => s !== null);
+    },
+    includes: (s) => s.status !== "Finished" && s.status !== "Cancelled",
+    compare: (a, b) => a.end_date.localeCompare(b.end_date) || a.id.localeCompare(b.id),
   });
 
-  const handleActiveSessionChanged = async () => {
-    // Re-fetch active sessions across all restaurants
-    const list = restaurants();
-    if (list) {
-      await loadActiveSessions(list);
-    }
-    setRefreshKey((k) => k + 1);
-  };
+  // Load them once the restaurants are known
+  createEffect(() => {
+    if ((restaurants() ?? []).length > 0) untrack(() => refresh());
+  });
 
   return (
     <section class="section">
@@ -861,7 +966,7 @@ export default function Orders() {
             </h2>
 
             {/* Loading active sessions */}
-            <Show when={activeLoading() && !activeLoaded()}>
+            <Show when={activeStatus() === "loading"}>
               <div class="has-text-centered py-4">
                 <progress class="progress is-success is-small" max="100" />
                 <p class="has-text-grey mt-2 is-size-7">
@@ -870,8 +975,12 @@ export default function Orders() {
               </div>
             </Show>
 
+            <Show when={activeStatus() === "failed"}>
+              <div class="notification is-danger is-light">Could not load the active sessions.</div>
+            </Show>
+
             {/* No active sessions */}
-            <Show when={activeLoaded() && activeSessions().length === 0}>
+            <Show when={activeStatus() === "ready" && activeSessions().length === 0}>
               <div class="notification is-light has-text-centered">
                 <p class="is-size-4 mb-2">😴</p>
                 <p class="has-text-grey">
@@ -884,12 +993,16 @@ export default function Orders() {
             {/* Active session cards */}
             <Show when={activeSessions().length > 0}>
               <For each={activeSessions()}>
-                {(entry) => (
-                  <ActiveSessionCard
-                    session={entry.session}
-                    restaurant={entry.restaurant}
-                    onChanged={handleActiveSessionChanged}
-                  />
+                {(session) => (
+                  <Show when={restaurants()?.find((r) => r.id === session.restaurant_id)}>
+                    {(restaurant) => (
+                      <ActiveSessionCard
+                        session={session}
+                        restaurant={restaurant()}
+                        refresh={() => refresh(session.id)}
+                      />
+                    )}
+                  </Show>
                 )}
               </For>
             </Show>

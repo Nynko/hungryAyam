@@ -50,6 +50,17 @@ pub struct MoveOrderToSessionRequest {
     pub new_session_id: Uuid,
 }
 
+/// Request body to mark order items of a session as paid or unpaid.
+///
+/// Carries the wanted state rather than toggling, so two people ticking the
+/// same item don't cancel each other out.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SetItemsPaidRequest {
+    pub order_item_ids: Vec<Uuid>,
+    pub paid: bool,
+}
+
 /// Summary of an order for list views (without full item details).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]

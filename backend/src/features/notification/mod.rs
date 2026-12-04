@@ -95,7 +95,7 @@ pub async fn send_order_notification(
     notification_secret: Option<&str>,
     sms_template: Option<&str>,
 ) -> anyhow::Result<()> {
-    let summary = crate::features::order::service::aggregate_session_summary(pool, session_id)
+    let summary = crate::features::order::service::aggregate_session_summary(pool, session_id, false)
         .await
         .unwrap_or_default();
 

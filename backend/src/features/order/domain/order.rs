@@ -38,6 +38,9 @@ pub struct OrderItem {
     #[create_ignore]
     pub slot_group: Option<String>,
     pub notes: Option<String>,
+    /// When the item was marked as paid (`None` = not paid yet).
+    #[create_ignore]
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 // ==================== Order Domain ====================

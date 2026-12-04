@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE order_items oi\n            SET paid_at = CASE WHEN $3::bool THEN COALESCE(oi.paid_at, NOW()) END\n            FROM orders o\n            WHERE o.id = oi.order_id\n              AND o.session_id = $1\n              AND (\n                    oi.id = ANY($2)\n                 OR (o.offer_id IS NOT NULL AND EXISTS (\n                        SELECT 1 FROM order_items sel\n                        WHERE sel.order_id = o.id AND sel.id = ANY($2)\n                    ))\n              )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c10b1ead9e077e77c09a4187278dc3536b918f3ee060a9de1e12d6bfea076186"
+}

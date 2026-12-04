@@ -44,6 +44,7 @@ use crate::{
         email::EmailService,
         live::LiveEvents,
         sms::OvhSmsClient,
+        stats::cache::StatsCache,
     }
 };
 
@@ -87,6 +88,8 @@ pub struct AppState {
     pub incoming_sms_token: Option<String>,
     /// Changes pushed to open pages. Fed by the listener started in `main`.
     pub live: LiveEvents,
+    /// Invalidated by `live` when the database announces a relevant change.
+    pub stats_cache: StatsCache,
 }
 
 impl AppState {
@@ -131,6 +134,8 @@ pub fn build_state(
     let order_service = OrderService::new(order_repository, offer_service.clone(), scheduler_notify.clone());
     let menu_scan_service = MenuScanService::new(db.clone());
 
+    let stats_cache = StatsCache::default();
+
     AppState {
         db,
         setup_completed,
@@ -153,6 +158,7 @@ pub fn build_state(
         notification_secret,
         sms_client,
         incoming_sms_token: None,
-        live: LiveEvents::new(),
+        live: LiveEvents::new(stats_cache.clone()),
+        stats_cache,
     }
 }

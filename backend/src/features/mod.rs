@@ -12,3 +12,4 @@ pub mod email;
 pub mod notification;pub mod sms;
 pub mod chat;
 pub mod live;
+pub mod stats;

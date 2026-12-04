@@ -23,7 +23,7 @@ use tracing::warn;
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::{auth::middleware::SiteAccess, state::AppState};
+use crate::{auth::middleware::SiteAccess, features::stats::cache::StatsCache, state::AppState};
 
 #[cfg(test)]
 mod tests;
@@ -40,16 +40,21 @@ pub enum LiveEvent {
     Session { session_id: Uuid },
     /// A message was added to a session's chat.
     Messages { session_id: Uuid },
+    /// The statistics changed.
+    Stats,
     /// Some events may have been missed: reload everything.
     Resync,
 }
 
 #[derive(Clone)]
-pub struct LiveEvents(broadcast::Sender<LiveEvent>);
+pub struct LiveEvents {
+    clients: broadcast::Sender<LiveEvent>,
+    stats_cache: StatsCache,
+}
 
 impl LiveEvents {
-    pub fn new() -> Self {
-        Self(broadcast::channel(256).0)
+    pub fn new(stats_cache: StatsCache) -> Self {
+        Self { clients: broadcast::channel(256).0, stats_cache }
     }
 
     /// Relay database notifications to the connected clients, forever.
@@ -60,6 +65,8 @@ impl LiveEvents {
                 if let Err(e) = events.listen(&pool).await {
                     warn!("Live updates: database listener failed, retrying: {e}");
                 }
+                // Changes are no longer announced
+                events.stats_cache.set_enabled(false);
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })
@@ -68,6 +75,7 @@ impl LiveEvents {
     async fn listen(&self, pool: &PgPool) -> sqlx::Result<()> {
         let mut listener = PgListener::connect_with(pool).await?;
         listener.listen(CHANNEL).await?;
+        self.stats_cache.set_enabled(true);
         // Changes made while not listening were missed
         self.send(LiveEvent::Resync);
         loop {
@@ -83,8 +91,12 @@ impl LiveEvents {
     }
 
     fn send(&self, event: LiveEvent) {
+        // Before telling the clients, as they will ask for the new statistics
+        if matches!(event, LiveEvent::Stats | LiveEvent::Resync) {
+            self.stats_cache.invalidate();
+        }
         // Only fails when nobody is connected
-        let _ = self.0.send(event);
+        let _ = self.clients.send(event);
     }
 }
 
@@ -94,7 +106,7 @@ pub fn live_routes() -> Router<AppState> {
 
 /// `GET /api/live` — stream of [`LiveEvent`]s.
 async fn live(_site: SiteAccess, State(state): State<AppState>) -> impl IntoResponse {
-    let stream = futures::stream::unfold(state.live.0.subscribe(), |mut rx| async move {
+    let stream = futures::stream::unfold(state.live.clients.subscribe(), |mut rx| async move {
         let event = match rx.recv().await {
             Ok(event) => event,
             // This client is too slow and skipped some events

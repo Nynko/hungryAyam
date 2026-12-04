@@ -14,14 +14,18 @@ use uuid::Uuid;
 
 use super::LiveEvent;
 
-/// Read the next event of the stream (skipping keep-alives).
+/// Read the next event of the stream (skipping keep-alives, and statistics
+/// events which have their own tests).
 async fn next_event(body: &mut Body) -> LiveEvent {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let frame = body.frame().await.expect("stream ended").unwrap().into_data().unwrap();
             let text = String::from_utf8(frame.to_vec()).unwrap();
             if let Some(data) = text.strip_prefix("data:") {
-                return serde_json::from_str(data.trim()).unwrap();
+                let event = serde_json::from_str(data.trim()).unwrap();
+                if event != LiveEvent::Stats {
+                    return event;
+                }
             }
         }
     })

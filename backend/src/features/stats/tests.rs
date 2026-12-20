@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{cache::StatsCache, top_orders, RestaurantTopOrders};
+use super::{cache::StatsCache, statistics, Spending, SpendingTotal, Statistics};
 use crate::{features::live::LiveEvents, state::AppState};
 
 struct Db {
@@ -78,14 +78,35 @@ impl Db {
         order
     }
 
+    async fn user(&self, name: &str) -> Uuid {
+        sqlx::query_scalar("INSERT INTO users (name, auth_method) VALUES ($1, 'Guest') RETURNING id")
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// An order without items, which only counts for spending.
+    async fn spend(&self, session: Uuid, user: Uuid, cents: i32) -> Uuid {
+        sqlx::query_scalar("INSERT INTO orders (user_id, session_id, total_price_cents) VALUES ($1, $2, $3) RETURNING id")
+            .bind(user)
+            .bind(session)
+            .bind(cents)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn run(&self, sql: &str, id: Uuid) {
         sqlx::query(sql).bind(id).execute(&self.pool).await.unwrap();
     }
 }
 
 /// E.g. `["Ayam: 2x 1 Nasi + 1 Teh", "Ayam: 1x [Menu] 1 Nasi"]`
-fn describe(top: &[RestaurantTopOrders]) -> Vec<String> {
-    top.iter()
+fn top_orders(stats: &Statistics) -> Vec<String> {
+    stats
+        .top_orders
+        .iter()
         .flat_map(|r| {
             r.orders.iter().map(|o| {
                 let offer = o.offer_title.as_ref().map(|t| format!("[{t}] ")).unwrap_or_default();
@@ -94,6 +115,22 @@ fn describe(top: &[RestaurantTopOrders]) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// E.g. `["all: 300 in 2 (t 200/1, u 100/1)", "Ayam: 300 in 2 (...)"]`
+fn spending(stats: &Statistics) -> Vec<String> {
+    let line = |name: &str, s: &SpendingTotal| {
+        let spenders: Vec<_> =
+            s.top_spenders.iter().map(|p| format!("{} {}/{}", p.user_name, p.total_cents, p.order_count)).collect();
+        format!("{name}: {} in {} ({})", s.total_cents, s.order_count, spenders.join(", "))
+    };
+    let mut lines = vec![line("all", &stats.spending.overall)];
+    lines.extend(stats.spending.restaurants.iter().map(|r| line(&r.restaurant_name, &r.spending)));
+    lines
+}
+
+async fn calculate(pool: &PgPool) -> Statistics {
+    statistics(pool).await.unwrap()
 }
 
 fn state(pool: &PgPool) -> AppState {
@@ -112,7 +149,7 @@ fn state(pool: &PgPool) -> AppState {
 #[sqlx::test]
 async fn ranks_whole_orders_per_restaurant(pool: PgPool) {
     let db = Db::new(pool.clone()).await;
-    assert!(top_orders(&pool).await.unwrap().is_empty());
+    assert!(top_orders(&calculate(&pool).await).is_empty());
 
     let ayam = db.restaurant("Ayam").await;
     let (nasi, teh) = (db.item(ayam, "Nasi").await, db.item(ayam, "Teh").await);
@@ -139,35 +176,41 @@ async fn ranks_whole_orders_per_restaurant(pool: PgPool) {
     db.order(s, None, &[soup]).await;
 
     let expected = ["Ayam: 2x 1 Nasi + 1 Teh", "Ayam: 1x [Menu] 1 Nasi + 1 Teh", "Ayam: 1x 2 Nasi + 1 Teh", "Bakso: 1x 1 Soup"];
-    assert_eq!(describe(&top_orders(&pool).await.unwrap()), expected);
+    assert_eq!(top_orders(&calculate(&pool).await), expected);
 
     // Same through the API
     let res = crate::app::build_app(state(&pool))
-        .oneshot(Request::get("/api/stats/top-orders").body(Body::empty()).unwrap())
+        .oneshot(Request::get("/api/stats").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert!(res.status().is_success());
     let json: serde_json::Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(json["data"][0]["orders"][0]["times_ordered"], 2);
-    assert_eq!(json["data"][1]["orders"][0]["items"][0]["name"], "Soup");
+    assert_eq!(json["data"]["top_orders"][0]["orders"][0]["times_ordered"], 2);
+    assert_eq!(json["data"]["top_orders"][1]["orders"][0]["items"][0]["name"], "Soup");
 }
 
-async fn read(db: &Db, cache: &StatsCache) -> Vec<String> {
-    describe(&cache.get_or_calculate(|| top_orders(&db.pool)).await.unwrap())
+type View = fn(&Statistics) -> Vec<String>;
+
+async fn read(db: &Db, cache: &StatsCache, view: View) -> Vec<String> {
+    view(&cache.get_or_calculate(|| statistics(&db.pool)).await.unwrap())
 }
 
 /// Let pending notifications arrive, then make sure the result is cached.
 async fn settle(db: &Db, cache: &StatsCache) {
     tokio::time::sleep(Duration::from_millis(200)).await;
-    read(db, cache).await;
+    read(db, cache, top_orders).await;
     let cached = cache.get_or_calculate(|| async { Err("not cached") }).await;
     assert!(cached.is_ok(), "the result should be cached");
 }
 
 async fn expect(db: &Db, cache: &StatsCache, change: &str, expected: &[&str]) {
+    expect_view(db, cache, change, top_orders, expected).await
+}
+
+async fn expect_view(db: &Db, cache: &StatsCache, change: &str, view: View, expected: &[&str]) {
     let mut actual = vec![];
     for _ in 0..100 {
-        actual = read(db, cache).await;
+        actual = read(db, cache, view).await;
         if actual == expected {
             return settle(db, cache).await;
         }
@@ -213,19 +256,33 @@ async fn every_relevant_change_drops_the_cache(pool: PgPool) {
     db.run("DELETE FROM order_sessions WHERE id = $1", s3).await;
     expect(&db, &cache, "session deleted", &[]).await;
 
+    // Spending: prices, owners and user names
+    let order = db.order(s1, None, &[nasi]).await;
+    let bob = db.user("Bob").await;
+    expect_view(&db, &cache, "spending", spending, &["all: 100 in 1 (t 100/1)", "Ayam: 100 in 1 (t 100/1)"]).await;
+    sqlx::query("UPDATE orders SET total_price_cents = 250").execute(&pool).await.unwrap();
+    expect_view(&db, &cache, "price changed", spending, &["all: 250 in 1 (t 250/1)", "Ayam: 250 in 1 (t 250/1)"]).await;
+    sqlx::query("UPDATE orders SET user_id = $1").bind(bob).execute(&pool).await.unwrap();
+    expect_view(&db, &cache, "owner changed", spending, &["all: 250 in 1 (Bob 250/1)", "Ayam: 250 in 1 (Bob 250/1)"]).await;
+    db.run("UPDATE users SET name = 'Rob' WHERE id = $1", bob).await;
+    expect_view(&db, &cache, "user renamed", spending, &["all: 250 in 1 (Rob 250/1)", "Ayam: 250 in 1 (Rob 250/1)"]).await;
+    db.run("DELETE FROM orders WHERE id = $1", order).await;
+    expect(&db, &cache, "order deleted again", &[]).await;
+
     // Payments, other statuses and other edits keep the cache
     db.order(s1, None, &[nasi]).await;
     expect(&db, &cache, "order placed again", &["Ayam: 1x 1 Mie"]).await;
     sqlx::query("UPDATE order_items SET paid_at = NOW()").execute(&pool).await.unwrap();
     db.run("UPDATE order_sessions SET status = 1 WHERE id = $1", s1).await;
     db.run("UPDATE items SET name = name, base_price_cents = 200 WHERE id = $1", nasi).await;
+    db.run("UPDATE users SET name = name, email = 'r@b.c' WHERE id = $1", bob).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(cache.get_or_calculate(|| async { Err("not cached") }).await.is_ok());
 
     // A lost database connection may hide changes: the cache is dropped
     sqlx::query("ALTER TABLE items DISABLE TRIGGER USER").execute(&pool).await.unwrap();
     db.run("UPDATE items SET name = 'Nasi' WHERE id = $1", nasi).await;
-    assert_eq!(read(&db, &cache).await, ["Ayam: 1x 1 Mie"]);
+    assert_eq!(read(&db, &cache, top_orders).await, ["Ayam: 1x 1 Mie"]);
     sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query ILIKE 'LISTEN%'")
         .execute(&pool)
         .await
@@ -235,6 +292,45 @@ async fn every_relevant_change_drops_the_cache(pool: PgPool) {
     listener.abort();
 }
 
+fn empty() -> Statistics {
+    Statistics { top_orders: vec![], spending: Spending { overall: SpendingTotal::default(), restaurants: vec![] } }
+}
+
+#[sqlx::test]
+async fn ranks_spenders_overall_and_per_restaurant(pool: PgPool) {
+    let db = Db::new(pool.clone()).await;
+    assert_eq!(spending(&calculate(&pool).await), ["all: 0 in 0 ()"]);
+
+    let (ann, bob, cat, dan) = (db.user("Ann").await, db.user("Bob").await, db.user("Cat").await, db.user("Dan").await);
+    let ayam = db.restaurant("Ayam").await;
+    let bakso = db.restaurant("Bakso").await;
+    let (s1, s2, s3) = (db.session(ayam).await, db.session(ayam).await, db.session(bakso).await);
+    db.spend(s1, ann, 1000).await;
+    db.spend(s2, ann, 500).await;
+    db.spend(s1, bob, 1200).await;
+    db.spend(s1, cat, 300).await;
+    db.spend(s1, dan, 200).await;
+    db.spend(s3, dan, 2000).await;
+    db.spend(s3, cat, 100).await;
+    // Cancelled sessions don't count
+    let cancelled = db.session(bakso).await;
+    db.spend(cancelled, bob, 9999).await;
+    db.run("UPDATE order_sessions SET status = 2 WHERE id = $1", cancelled).await;
+
+    // Top 3 only, biggest restaurant first, ties by name
+    assert_eq!(
+        spending(&calculate(&pool).await),
+        [
+            "all: 5300 in 7 (Dan 2200/2, Ann 1500/2, Bob 1200/1)",
+            "Ayam: 3200 in 5 (Ann 1500/2, Bob 1200/1, Cat 300/1)",
+            "Bakso: 2100 in 2 (Dan 2000/1, Cat 100/1)",
+        ]
+    );
+    db.spend(s3, bob, 1100).await;
+    assert_eq!(spending(&calculate(&pool).await)[2], "Bakso: 3200 in 3 (Dan 2000/1, Bob 1100/1, Cat 100/1)");
+    assert_eq!(spending(&calculate(&pool).await)[1], "Ayam: 3200 in 5 (Ann 1500/2, Bob 1200/1, Cat 300/1)");
+}
+
 #[tokio::test]
 async fn cache_only_keeps_results_known_to_be_current() {
     let cache = StatsCache::default();
@@ -242,7 +338,7 @@ async fn cache_only_keeps_results_known_to_be_current() {
     let calculate = || async {
         runs.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
-        Ok::<_, ()>(vec![])
+        Ok::<_, ()>(empty())
     };
 
     // Not listening to changes: never kept
@@ -255,7 +351,7 @@ async fn cache_only_keeps_results_known_to_be_current() {
     cache
         .get_or_calculate(|| async {
             cache.invalidate();
-            Ok::<_, ()>(vec![])
+            Ok::<_, ()>(empty())
         })
         .await
         .unwrap();

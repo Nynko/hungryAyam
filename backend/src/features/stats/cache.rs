@@ -3,9 +3,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use super::RestaurantTopOrders;
+use super::Statistics;
 
-type Value = Arc<Vec<RestaurantTopOrders>>;
+type Value = Arc<Statistics>;
 
 /// Keeps the statistics in memory until something changes them.
 ///
@@ -45,7 +45,7 @@ impl StatsCache {
 
     pub async fn get_or_calculate<E, F>(&self, calculate: impl FnOnce() -> F) -> Result<Value, E>
     where
-        F: Future<Output = Result<Vec<RestaurantTopOrders>, E>>,
+        F: Future<Output = Result<Statistics, E>>,
     {
         if let Some(value) = self.cached() {
             return Ok(value);

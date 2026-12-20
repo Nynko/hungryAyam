@@ -1,5 +1,7 @@
 //! Statistics about past orders, cached until something changes them.
 
+use std::collections::HashMap;
+
 use axum::{extract::State, routing::get, Router};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -17,8 +19,18 @@ pub mod cache;
 #[cfg(test)]
 mod tests;
 
-/// How many orders are listed per restaurant.
-const TOP: i64 = 3;
+/// How many entries each ranking lists.
+const TOP: usize = 3;
+
+/// Everything shown on the Statistics page. Orders of cancelled sessions don't
+/// count; those of sessions still open do.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct Statistics {
+    /// Restaurants without orders are left out.
+    pub top_orders: Vec<RestaurantTopOrders>,
+    pub spending: Spending,
+}
 
 /// The most frequent orders of a restaurant, most frequent first.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -46,24 +58,68 @@ pub struct TopOrderItem {
     pub quantity: u32,
 }
 
-pub fn stats_routes() -> Router<AppState> {
-    Router::new().route("/api/stats/top-orders", get(get_top_orders))
+/// Amounts are the prices of the orders when they were placed.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct Spending {
+    /// All restaurants together.
+    pub overall: SpendingTotal,
+    /// Restaurants without orders are left out. Biggest total first.
+    pub restaurants: Vec<RestaurantSpending>,
 }
 
-/// `GET /api/stats/top-orders` — restaurants without orders are left out.
-async fn get_top_orders(
-    State(state): State<AppState>,
-) -> Result<ApiJson<ApiResponse<Vec<RestaurantTopOrders>>>, ApiError> {
-    let top = state
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct RestaurantSpending {
+    pub restaurant_id: Uuid,
+    pub restaurant_name: String,
+    pub spending: SpendingTotal,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct SpendingTotal {
+    #[ts(type = "number")]
+    pub total_cents: i64,
+    #[ts(type = "number")]
+    pub order_count: i64,
+    /// Biggest spenders first.
+    pub top_spenders: Vec<Spender>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct Spender {
+    pub user_id: Uuid,
+    pub user_name: String,
+    #[ts(type = "number")]
+    pub total_cents: i64,
+    #[ts(type = "number")]
+    pub order_count: i64,
+}
+
+pub fn stats_routes() -> Router<AppState> {
+    Router::new().route("/api/stats", get(get_statistics))
+}
+
+/// `GET /api/stats`
+async fn get_statistics(State(state): State<AppState>) -> Result<ApiJson<ApiResponse<Statistics>>, ApiError> {
+    let stats = state
         .stats_cache
-        .get_or_calculate(|| top_orders(&state.db))
+        .get_or_calculate(|| statistics(&state.db))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok(ApiJson(ApiResponse::success(top.as_ref().clone())))
+    Ok(ApiJson(ApiResponse::success(stats.as_ref().clone())))
 }
 
-/// Anything this query depends on must be covered by a `stats_notify` trigger
-/// (see the `stats_events` migration), or the cache will become outdated.
+/// Anything the queries below depend on must be covered by a `stats_notify`
+/// trigger (see the `stats_*events` migrations), or the cache will become
+/// outdated.
+async fn statistics(pool: &PgPool) -> sqlx::Result<Statistics> {
+    let (top_orders, spending) = tokio::try_join!(top_orders(pool), spending(pool))?;
+    Ok(Statistics { top_orders, spending })
+}
+
 async fn top_orders(pool: &PgPool) -> sqlx::Result<Vec<RestaurantTopOrders>> {
     // Items are compared by name: one recreated under the same name is the same
     let rows = sqlx::query!(
@@ -98,7 +154,7 @@ async fn top_orders(pool: &PgPool) -> sqlx::Result<Vec<RestaurantTopOrders>> {
         ORDER BY r.name, r.id, ranked.position
         "#,
         OrderSessionStatus::Cancelled.as_i16(),
-        TOP,
+        TOP as i64,
     )
     .fetch_all(pool)
     .await?;
@@ -132,4 +188,82 @@ fn count_items(sorted_names: Vec<String>) -> Vec<TopOrderItem> {
         }
     }
     items
+}
+
+async fn spending(pool: &PgPool) -> sqlx::Result<Spending> {
+    // One row per restaurant and user: few enough to total in Rust
+    let rows = sqlx::query!(
+        r#"
+        SELECT r.id AS restaurant_id, r.name AS restaurant_name,
+               u.id AS user_id, u.name AS user_name,
+               SUM(o.total_price_cents)::bigint AS "total_cents!",
+               COUNT(*) AS "order_count!"
+        FROM orders o
+        JOIN order_sessions s ON s.id = o.session_id
+        JOIN restaurants r ON r.id = s.restaurant_id
+        JOIN users u ON u.id = o.user_id
+        WHERE s.status <> $1
+        GROUP BY r.id, u.id
+        "#,
+        OrderSessionStatus::Cancelled.as_i16(),
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut overall = Totals::default();
+    let mut restaurants: HashMap<Uuid, (String, Totals)> = HashMap::new();
+    for row in rows {
+        let spender = Spender {
+            user_id: row.user_id,
+            user_name: row.user_name,
+            total_cents: row.total_cents,
+            order_count: row.order_count,
+        };
+        overall.add(spender.clone());
+        restaurants
+            .entry(row.restaurant_id)
+            .or_insert_with(|| (row.restaurant_name, Totals::default()))
+            .1
+            .add(spender);
+    }
+
+    let mut restaurants: Vec<RestaurantSpending> = restaurants
+        .into_iter()
+        .map(|(restaurant_id, (restaurant_name, totals))| RestaurantSpending {
+            restaurant_id,
+            restaurant_name,
+            spending: totals.finish(),
+        })
+        .collect();
+    restaurants.sort_by(|a, b| {
+        b.spending.total_cents.cmp(&a.spending.total_cents).then_with(|| a.restaurant_name.cmp(&b.restaurant_name))
+    });
+    Ok(Spending { overall: overall.finish(), restaurants })
+}
+
+/// Spending of each user, merged across rows.
+#[derive(Default)]
+struct Totals(HashMap<Uuid, Spender>);
+
+impl Totals {
+    fn add(&mut self, spender: Spender) {
+        match self.0.get_mut(&spender.user_id) {
+            Some(s) => {
+                s.total_cents += spender.total_cents;
+                s.order_count += spender.order_count;
+            }
+            None => {
+                self.0.insert(spender.user_id, spender);
+            }
+        }
+    }
+
+    fn finish(self) -> SpendingTotal {
+        let mut spenders: Vec<Spender> = self.0.into_values().collect();
+        let total_cents = spenders.iter().map(|s| s.total_cents).sum();
+        let order_count = spenders.iter().map(|s| s.order_count).sum();
+        spenders.sort_by(|a, b| b.total_cents.cmp(&a.total_cents).then_with(|| a.user_name.cmp(&b.user_name)));
+        spenders.truncate(TOP);
+        SpendingTotal { total_cents, order_count, top_spenders: spenders }
+    }
 }

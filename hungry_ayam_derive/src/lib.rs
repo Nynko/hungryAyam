@@ -29,7 +29,7 @@
 //!
 //! - `name` — fields are required by default
 //! - `name(all_optional)` — fields are wrapped in `Option<T>` by default
-//! - Bare `update` is treated as `update(all_optional)` for backward compatibility
+//! - `name(all_required)` — same as bare `name`
 //!
 //! ### Field attributes
 //!

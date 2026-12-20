@@ -38,21 +38,30 @@ The backend is the **single authority**:
 
 ```
 src/
+├─ auth/                 # Session tokens, cookies, auth routes, middleware extractors
 ├─ features/
-│  ├─ auth/              # JWT, cookies, session tokens, middleware extractors
+│  ├─ app_setup/         # First-run admin bootstrap
 │  ├─ user/              # Users, roles, guest/password auth
 │  ├─ restaurant/        # Restaurant CRUD
 │  ├─ item/              # Menu items & tags
 │  ├─ menu/              # Menus, sections, section items
 │  ├─ order/             # Order sessions, orders, order items, settings
 │  ├─ offer/             # Offer slots, constraints, price validation
-│  ├─ availability/      # Availability rules (date range, time window, weekdays)
+│  ├─ availability/      # Availability rules (date range, time window, weekdays, holidays)
 │  ├─ upload/            # Image upload & WebP conversion
-│  └─ menu_scan/         # AI-powered menu scanning (Claude API)
+│  ├─ menu_scan/         # AI-powered menu scanning (Claude API, background jobs)
+│  ├─ notification/      # Signed order-notification links for the iPhone Shortcut
+│  ├─ email/             # SMTP notification emails
+│  ├─ sms/               # OVH SMS client (fallback sender, reply polling)
+│  ├─ chat/              # Per-session SMS conversation with the restaurant
+│  ├─ live/              # Server-Sent Events fed by Postgres NOTIFY
+│  └─ stats/             # Statistics page data, cached until invalidated
 │
 ├─ types/                # Validated custom types (Name, Email, PriceCents, …)
+├─ traits/, utils/       # Small shared helpers
 ├─ errors/               # ApiError — typed errors, internal errors logged not exposed
-├─ scheduler/            # Background tasks (auto-close sessions, reset menus)
+├─ scheduler/            # Background tasks (auto-close/finish sessions, reset menus, SMS fallback)
+├─ setup_middleware.rs   # Redirects to /setup until the first admin exists
 ├─ state.rs              # Shared app state (DB pool, config)
 ├─ app.rs                # Router & middleware setup
 └─ main.rs               # Application bootstrap
@@ -62,7 +71,7 @@ src/
 
 ## 🌐 API Overview
 
-All routes are prefixed with `/api/`.
+All routes are prefixed with `/api/`, except the first-run `/setup`.
 
 | Group | Key endpoints |
 |---|---|
@@ -71,13 +80,16 @@ All routes are prefixed with `/api/`.
 | **Restaurants** | CRUD + active listing |
 | **Items & Tags** | CRUD, batch create, restaurant-scoped listing |
 | **Menus** | CRUD with sections & items, permanent vs. non-permanent menus |
-| **Order Sessions** | Lifecycle: Open → Closed/Cancelled → Sent, per-restaurant settings |
-| **Orders** | Create, list (mine / all / summaries) |
+| **Order Sessions** | Lifecycle (see below), per-restaurant settings, `GET/POST /order-sessions/:id/messages` (chat) |
+| **Orders** | Create, list (mine / all / summaries), mark items paid |
 | **Offers** | Slots & constraints, price validation, activate/deactivate |
 | **Availability** | Rules assignable to restaurants, menus, items, or offers |
 | **Uploads** | `POST /uploads` — auto-resized WebP images |
-| **Menu Scan** | `POST /menu-scan` (images), `POST /menu-scan-url` (URL scraping) |
-| **Setup** | `GET /setup`, `POST /setup` — first-run admin bootstrap |
+| **Menu Scan** | `POST /menu-scan` starts a job, `GET /menu-scan-jobs/:id` polls it |
+| **Notifications / SMS** | `GET /verify-notification`, `GET /confirm-sms`, `POST /incoming-sms`, admin email/SMS settings |
+| **Live** | `GET /live` — Server-Sent Events announcing what changed |
+| **Stats** | `GET /stats` — data for the Statistics page |
+| **Setup** | `GET /setup`, `POST /setup` (no `/api` prefix) — first-run admin bootstrap |
 
 ---
 
@@ -122,9 +134,13 @@ Each concept (e.g. `Restaurant`) is represented by **one Rust struct** that curr
 Type aliases express architectural intent without duplication:
 
 ```rust
-pub type RestaurantRow = Restaurant; // repository layer
-pub type RestaurantDto = Restaurant; // API layer
+pub type UserRow = User; // repository layer (features/user/db_model.rs)
 ```
+
+Two macros keep this cheap:
+
+* **`#[domain_struct(create, update(all_optional))]`** (`hungry_ayam_derive`) generates `CreateX` / `UpdateX` input structs from the domain struct — see [`hungry_ayam_derive/README.md`](../hungry_ayam_derive/README.md).
+* **`validated_type!` / `validated_enum!`** (`src/types/validated.rs`) define newtypes like `Name` or `PriceCents` that validate on JSON deserialization *and* on DB decode. Repositories use `sqlx::query_as!` with type overrides (`name as "name: Name"`) to read straight into domain structs.
 
 ### Evolution path
 
@@ -142,10 +158,19 @@ No large refactors required — the architecture already shows where and how to 
 
 ### AI-Powered Menu Scanning
 
-* Endpoint: `POST /api/menu-scan` (up to 5 images × 10 MB) and `POST /api/menu-scan-url` (URL scraping + images)
-* Uses **Claude claude-sonnet-4-20250514** to extract sections, items, tags, and prices from menu photos or web pages
+* `POST /api/menu-scan` (up to 10 images × 10 MB) starts a background job; poll it with `GET /api/menu-scan-jobs/:id`
+* Uses Claude (`claude-sonnet-5` by default, override with `ANTHROPIC_MODEL`) to extract sections, items, tags, and prices from menu photos
 * Daily rate limits: 20 global / 5 per user
-* Cancellation token propagated to Claude API on client disconnect
+
+### Restaurant Notifications
+
+* When a session is sent, the restaurant contact gets an email (SMTP) that an iPhone Shortcut turns into an SMS
+* The Shortcut confirms via `GET /api/confirm-sms`; if it doesn't in time, the scheduler sends the SMS through OVH
+* Restaurant replies arrive via `POST /api/incoming-sms` or OVH polling and show up in the session chat
+
+### Live Updates
+
+Postgres triggers `NOTIFY` on changes; `GET /api/live` relays them to open pages as Server-Sent Events, which then refetch the affected data.
 
 ### Image Upload & Optimisation
 
@@ -174,12 +199,14 @@ Rules are assignable to restaurants, menus, items, and offers:
 ### Order Session Lifecycle
 
 ```
-Open → Closed → Sent
-     ↘ Cancelled
+Open → Closed → Confirmed → Finished               (manual)
+Open → Closed → Requested → Confirmed → Finished   (manual send request)
+Open → Closed → SmsSent   → Confirmed → Finished   (SMS confirmed by Shortcut / OVH fallback)
+Any non-terminal state → Cancelled
 ```
 
-* Sessions auto-close after `duration_minutes` (background scheduler)
-* Closed sessions can be reopened; Sent/Cancelled are terminal
+* Sessions auto-close after `duration_minutes` and auto-finish at the end of the pickup day (background scheduler)
+* Finished and Cancelled are terminal
 * Non-permanent menus auto-reset after a session closes
 * Per-restaurant: order limit and minimum order price
 
@@ -188,10 +215,10 @@ Open → Closed → Sent
 ## 🗄️ Database & Migrations
 
 * Managed via **SQLx migrations** (`migrations/`)
-* 24 migrations as of April 2026
 * Schema lives in SQL, not Rust — versioned and repeatable
+* After changing a `query!` / `query_as!`, run `cargo sqlx prepare` to refresh `.sqlx/`
 
-Key tables: `app_settings`, `users`, `user_sessions`, `restaurants`, `menus`, `menu_sections`, `menu_section_items`, `items`, `tags`, `order_sessions`, `orders`, `user_order_items`, `offers`, `offer_slots`, `offer_slot_constraints`, `availability_rules`, `restaurant_order_settings`, `scheduled_tasks`
+Key tables: `app_settings`, `users`, `user_sessions`, `restaurants`, `menus`, `menu_sections`, `menu_section_items`, `items`, `tags`, `item_tags`, `order_sessions`, `orders`, `order_items`, `offers`, `offer_slots`, `offer_slot_constraints`, `availability_rules`, `restaurant_order_settings`, `scheduled_task_log`, `menu_scan_jobs`, `notification_events`, `session_messages`, `ovh_incoming_processed`
 
 ---
 
@@ -206,8 +233,10 @@ Key tables: `app_settings`, `users`, `user_sessions`, `restaurants`, `menus`, `m
 | `ts-rs` 7 | TypeScript type generation |
 | `argon2` | Password hashing |
 | `image` / `webp` | Image processing & WebP encoding |
-| `reqwest` 0.12 | HTTP client (Claude API calls) |
-| `tokio-util` | CancellationToken |
+| `reqwest` 0.12 | HTTP client (Claude and OVH APIs) |
+| `lettre` | SMTP notification emails |
+| `hmac` / `sha2` | Signed notification links |
+| `chrono-tz` | Restaurant time zones |
 | `tracing` | Structured logging |
 | `anyhow` / `thiserror` | Error handling |
 

@@ -1,36 +1,41 @@
-## Usage
+# HungryAyam Frontend (SolidJS)
 
-Those templates dependencies are maintained via [pnpm](https://pnpm.io) via `pnpm up -Lri`.
+SolidJS + TypeScript + Vite + Bulma, managed with **Deno**.
 
-This is the reason you see a `pnpm-lock.yaml`. That being said, any package manager will work. This file can be safely be removed once you clone a template.
+## Commands
 
 ```bash
-$ npm install # or pnpm install or yarn install
+deno install        # install dependencies
+deno task dev       # dev server on http://localhost:3000
+deno task build     # production build into dist/
+deno task serve     # preview the production build
 ```
 
-### Learn more on the [Solid Website](https://solidjs.com) and come chat with us on our [Discord](https://discord.com/invite/solidjs)
+The dev server proxies `/api` and `/setup` to a backend on `http://localhost:3001`
+(see `vite.config.ts`), so run the backend locally with `BIND_ADDR=127.0.0.1:3001`.
 
-## Available Scripts
+In production the `Dockerfile` builds `dist/` and serves it with nginx (`nginx.conf`),
+which also proxies the API to the backend container.
 
-In the project directory, you can run:
+## Structure
 
-### `npm run dev` or `npm start`
+```
+src/
+├── pages/        # Route-level views (Orders, Restaurants, MenuEditor, Statistics, Admin, …)
+├── components/   # UI components
+├── layouts/      # Page shell
+├── stores/       # Reactive state (SolidJS stores)
+└── lib/          # Helpers (availability, live updates, drag & drop, …)
+```
 
-Runs the app in the development mode.<br>
-Open [http://localhost:3000](http://localhost:3000) to view it in the browser.
+## Types
 
-The page will reload if you make edits.<br>
+API types are generated from the Rust structs (`#[ts(export)]`) into `backend/bindings/`
+and imported through the `@bindings/*` alias. Don't edit them by hand.
 
-### `npm run build`
+## Environment
 
-Builds the app for production to the `dist` folder.<br>
-It correctly bundles Solid in production mode and optimizes the build for the best performance.
-
-The build is minified and the filenames include the hashes.<br>
-Your app is ready to be deployed!
-
-## Deployment
-
-You can deploy the `dist` folder to any static host provider (netlify, surge, now, etc.)
-
-## This project was created with the [Solid CLI](https://github.com/solidjs-community/solid-cli)
+| Variable | Description |
+|---|---|
+| `VITE_APP_TITLE` | App name shown in the UI and browser tab |
+| `VITE_APP_IMAGE_URL` | Optional default image |

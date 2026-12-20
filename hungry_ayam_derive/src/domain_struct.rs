@@ -4,7 +4,6 @@
 //! a `{PascalName}{StructName}` (snake_case is converted, e.g. `unit_create` → `UnitCreate`).
 //!
 //! Fields are required by default. Use `name(all_optional)` to wrap all fields in `Option`.
-//! Bare `update` is treated as `update(all_optional)` for backward compatibility.
 //!
 //! Per-variant field attributes: `{name}_ignore`, `{name}_optional`, `{name}_required`, `{name}_type(T)`, `{name}_nested`.
 //! Global field attributes: `derived_domain_ignore`, `derived_domain_optional`, `derived_type(T)`, `derived_nested`.
@@ -22,7 +21,7 @@ use syn::parse::{Parse, ParseStream};
 pub struct VariantConfig {
     /// The variant name as written by the user (e.g. "create", "update", "unit")
     pub name: String,
-    /// Whether fields default to optional (like old `update` behavior)
+    /// Whether fields default to optional (`name(all_optional)`)
     pub all_optional: bool,
 }
 

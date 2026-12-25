@@ -23,6 +23,11 @@ impl AppSetupService {
         }
     }
 
+    /// Maximum nesting depth allowed for menu sections.
+    pub async fn max_menu_nesting_depth(&self) -> anyhow::Result<i16> {
+        self.repository.get_max_menu_nesting_depth().await
+    }
+
     pub async fn setup_app(&self, request: AppSetupRequest) -> anyhow::Result<AppSetup> {
         // Hash the access code with SHA-256 before storing
         // (ClearPassword is already validated by serde deserialization)

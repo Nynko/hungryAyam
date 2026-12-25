@@ -1111,6 +1111,149 @@ async fn test_update_move_subsection_to_top_level(pool: PgPool) {
     assert!(sections.iter().any(|s| s["name"] == "Nested"));
 }
 
+// ── Move a top-level section under another section ───────────────
+
+/// Create a menu with `Mains` (one item) and `Sides` (with subsection `Rice`),
+/// returning (menu id, Mains id, Sides id).
+async fn create_two_section_menu(
+    router: &Router,
+    restaurant_id: Uuid,
+    token: &str,
+) -> (String, String, String) {
+    let mut payload = full_menu_json(restaurant_id);
+    let mut mains = payload["sections"][0].clone();
+    mains["name"] = json!("Mains");
+    let mut rice = mains.clone();
+    rice["name"] = json!("Rice");
+    rice["items"] = json!([]);
+    let mut sides = rice.clone();
+    sides["name"] = json!("Sides");
+    sides["position"] = json!(10);
+    sides["subsections"] = json!([rice]);
+    payload["sections"] = json!([mains, sides]);
+
+    let (status, body) = post_auth(router, "/api/menus", payload, token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let menu = &body["data"];
+    (id(menu), id(&menu["sections"][0]), id(&menu["sections"][1]))
+}
+
+#[sqlx::test]
+async fn test_update_move_section_under_another(pool: PgPool) {
+    let (_user_id, restaurant_id, token) = seed(&pool).await;
+    let router = app(pool);
+    let (menu_id, mains_id, sides_id) =
+        create_two_section_menu(&router, restaurant_id, &token).await;
+
+    let (status, body) = post_auth(
+        &router,
+        "/api/update-menu",
+        json!({
+            "menu_id": menu_id,
+            "actions": [
+                {
+                    "ChangeSectionForSubSection": {
+                        "subsection_id": { "Existing": mains_id },
+                        "section_id": { "Existing": sides_id }
+                    }
+                },
+                {
+                    "ChangePositionSection": {
+                        "section_id": { "Existing": mains_id },
+                        "position": 20000
+                    }
+                }
+            ]
+        }),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let sections = body["data"]["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1);
+    let subs = sections[0]["subsections"].as_array().unwrap();
+    assert_eq!(subs.len(), 2);
+    assert_eq!(subs[1]["id"], json!(mains_id));
+    assert_eq!(subs[1]["parent_id"], json!(sides_id));
+    assert_eq!(subs[1]["position"], 20000);
+    assert_eq!(subs[1]["items"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test]
+async fn test_update_move_section_with_subsections_too_deep(pool: PgPool) {
+    let (_user_id, restaurant_id, token) = seed(&pool).await;
+    let router = app(pool);
+    let (menu_id, mains_id, sides_id) =
+        create_two_section_menu(&router, restaurant_id, &token).await;
+
+    // Sides already has a subsection: nesting it would reach depth 3.
+    let (status, body) = post_auth(
+        &router,
+        "/api/update-menu",
+        json!({
+            "menu_id": menu_id,
+            "actions": [
+                {
+                    "ChangeSectionForSubSection": {
+                        "subsection_id": { "Existing": sides_id },
+                        "section_id": { "Existing": mains_id }
+                    }
+                }
+            ]
+        }),
+        &token,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+
+    let (_, body) = get(&router, &format!("/api/menus/{menu_id}")).await;
+    assert_eq!(body["data"]["sections"].as_array().unwrap().len(), 2);
+}
+
+#[sqlx::test]
+async fn test_update_move_section_into_one_created_in_same_batch(pool: PgPool) {
+    let (_user_id, restaurant_id, token) = seed(&pool).await;
+    let router = app(pool);
+    let (menu_id, mains_id, _) = create_two_section_menu(&router, restaurant_id, &token).await;
+
+    let (status, body) = post_auth(
+        &router,
+        "/api/update-menu",
+        json!({
+            "menu_id": menu_id,
+            "actions": [
+                {
+                    "AddSection": {
+                        "parent_id": { "Existing": menu_id },
+                        "section": {
+                            "menu_id": menu_id,
+                            "name": "Lunch",
+                            "description": null,
+                            "position": 30000,
+                            "is_active": true,
+                        }
+                    }
+                },
+                {
+                    "ChangeSectionForSubSection": {
+                        "subsection_id": { "Existing": mains_id },
+                        "section_id": { "CreatedByAction": 0 }
+                    }
+                }
+            ]
+        }),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let sections = body["data"]["sections"].as_array().unwrap();
+    let lunch = sections.iter().find(|s| s["name"] == "Lunch").unwrap();
+    assert_eq!(lunch["subsections"][0]["id"], json!(mains_id));
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Validation / error tests
 // ═══════════════════════════════════════════════════════════════════

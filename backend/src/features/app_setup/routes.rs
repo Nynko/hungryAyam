@@ -24,6 +24,8 @@ use crate::{
 #[derive(Serialize)]
 pub struct SetupStatus {
     completed: bool,
+    /// Lets the menu editor refuse moves the server would reject.
+    max_menu_nesting_depth: i16,
 }
 
 pub fn setup_routes() -> Router<AppState>{
@@ -32,9 +34,19 @@ pub fn setup_routes() -> Router<AppState>{
 }
 
 
-pub async fn get_setup_status(State(state): State<AppState>) -> ApiJson<ApiResponse<SetupStatus>> {
+pub async fn get_setup_status(
+    State(state): State<AppState>,
+) -> Result<ApiJson<ApiResponse<SetupStatus>>, ApiError> {
     let completed = state.setup_completed.load(std::sync::atomic::Ordering::SeqCst);
-    ApiJson(ApiResponse::success(SetupStatus { completed }))
+    let max_menu_nesting_depth = state
+        .setup_service
+        .max_menu_nesting_depth()
+        .await
+        .map_err(ApiError::from)?;
+    Ok(ApiJson(ApiResponse::success(SetupStatus {
+        completed,
+        max_menu_nesting_depth,
+    })))
 }
 
 pub async fn setup_app(

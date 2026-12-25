@@ -7,6 +7,7 @@ import type { MenuSectionItem } from "@bindings/MenuSectionItem";
 import type { CreateMenu } from "@bindings/CreateMenu";
 import type { CreateMenuSection } from "@bindings/CreateMenuSection";
 import type { CreateMenuSectionItem } from "@bindings/CreateMenuSectionItem";
+import type { EntityRef } from "@bindings/EntityRef";
 import type { UpdateMenuAction } from "@bindings/UpdateMenuAction";
 import type { UpdateMenuActionsRequest } from "@bindings/UpdateMenuActionsRequest";
 import type { ResetMenuRequest } from "@bindings/ResetMenuRequest";
@@ -14,6 +15,8 @@ import type { ResetMenuResponse } from "@bindings/ResetMenuResponse";
 import type { ApiResponse } from "@bindings/ApiResponse";
 import type { MenuScanResponse } from "@bindings/MenuScanResponse";
 import type { ScannedSection } from "@bindings/ScannedSection";
+import type { SectionPlacement } from "@/lib/dnd";
+import { maxMenuNestingDepth } from "@/stores/setupStore";
 
 // ═══════════════════════════════════════════════════════════════════
 // Position helpers
@@ -283,12 +286,9 @@ function actionMergeKey(action: UpdateMenuAction): string | null {
     const refKey = "Existing" in ref ? ref.Existing : `created:${ref.CreatedByAction}`;
     return `ChangeSectionForItem:${refKey}`;
   }
-  if ("ChangeSectionForSubSection" in action) {
-    const ref = action.ChangeSectionForSubSection.subsection_id;
-    const refKey = "Existing" in ref ? ref.Existing : `created:${ref.CreatedByAction}`;
-    return `ChangeSectionForSubSection:${refKey}`;
-  }
   // AddSection, AddItem — don't merge (each add is unique)
+  // ChangeSectionForSubSection — don't merge: merging rewrites the older entry
+  // in place, where the new parent may not exist yet or may still be too deep.
   return null;
 }
 
@@ -386,6 +386,12 @@ const [editorState, setEditorState] = createStore<MenuEditorState>({
 const [actionQueue, setActionQueue] = createSignal<UpdateMenuAction[]>([]);
 /** Maps temp IDs (sections and items) to the action queue index that created them. */
 const tempIdToActionIndex = new Map<string, number>();
+/**
+ * Height of the tallest subtree removed from each section since the last load.
+ * Removed sections are only deactivated on the server, so they still count
+ * towards its nesting depth check.
+ */
+const removedSubtreeHeights = new Map<string, number>();
 const [editorLoading, setEditorLoading] = createSignal(false);
 const [editorError, setEditorError] = createSignal<string | null>(null);
 const [editorSaving, setEditorSaving] = createSignal(false);
@@ -413,6 +419,7 @@ function initNewMenu(restaurantId: string): void {
     );
     setActionQueue([]);
     tempIdToActionIndex.clear();
+    removedSubtreeHeights.clear();
     setEditorError(null);
     setDirty(false);
   });
@@ -423,8 +430,12 @@ function initNewMenu(restaurantId: string): void {
  * Maps the scan response into DraftMenu format so the user can review/edit.
  */
 function initFromScan(restaurantId: string, scan: MenuScanResponse): void {
-  const mapSection = (s: ScannedSection, parentId: string | null): DraftSection => ({
-    id: tempId(),
+  const mapSection = (
+    s: ScannedSection,
+    parentId: string | null,
+    id: string = tempId(),
+  ): DraftSection => ({
+    id,
     isNew: true,
     menu_id: "",
     parent_id: parentId,
@@ -451,7 +462,7 @@ function initFromScan(restaurantId: string, scan: MenuScanResponse): void {
         tags: si.item.tags.map((t) => ({ id: null, name: t.name })),
       },
     })),
-    subsections: s.subsections.map((sub) => mapSection(sub, null)),
+    subsections: s.subsections.map((sub) => mapSection(sub, id)),
   });
 
   batch(() => {
@@ -472,6 +483,7 @@ function initFromScan(restaurantId: string, scan: MenuScanResponse): void {
     );
     setActionQueue([]);
     tempIdToActionIndex.clear();
+    removedSubtreeHeights.clear();
     setEditorError(null);
     setDirty(true);
   });
@@ -491,6 +503,7 @@ function loadMenuForEditing(menu: Menu): void {
     );
     setActionQueue([]);
     tempIdToActionIndex.clear();
+    removedSubtreeHeights.clear();
     setEditorError(null);
     setDirty(false);
   });
@@ -561,6 +574,7 @@ function pushAction(action: UpdateMenuAction): void {
 function clearActions(): void {
   setActionQueue([]);
   tempIdToActionIndex.clear();
+  removedSubtreeHeights.clear();
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -828,6 +842,13 @@ function removeSection(sectionId: string): void {
     // Subsection — remove from parent
     const parentPath = path.slice(0, -1);
     const indexInParent = path[path.length - 1];
+    if (!editorState.isNewMenu) {
+      const parent = getSectionByPath(editorState.draft.sections, parentPath)!;
+      removedSubtreeHeights.set(parent.id, Math.max(
+        removedSubtreeHeights.get(parent.id) ?? 0,
+        sectionHeight(parent.subsections[indexInParent]),
+      ));
+    }
     produceSectionUpdate(parentPath, (parent) => {
       parent.subsections.splice(indexInParent, 1);
     });
@@ -1037,55 +1058,157 @@ function removeItem(sectionId: string, itemId: string): void {
 // Draft mutations — Reordering
 // ═══════════════════════════════════════════════════════════════════
 
-/**
- * Move a section to a new position within its sibling list.
- * `newIndex` is the desired index in the sorted sibling array.
- */
-function moveSectionToIndex(sectionId: string, newIndex: number): void {
-  const path = findSectionPath(editorState.draft.sections, sectionId);
-  if (!path) return;
-
-  // Get the sibling list
-  let siblings: DraftSection[];
-  if (path.length === 1) {
-    siblings = editorState.draft.sections;
-  } else {
-    const parentPath = path.slice(0, -1);
-    const parent = getSectionByPath(editorState.draft.sections, parentPath);
-    siblings = parent?.subsections ?? [];
+/** Children of `parentId` (`null` = top level), sorted by position. */
+function sortedChildSections(parentId: string | null): DraftSection[] {
+  let children = editorState.draft.sections;
+  if (parentId !== null) {
+    const path = findSectionPath(editorState.draft.sections, parentId);
+    children = (path && getSectionByPath(editorState.draft.sections, path)?.subsections) ?? [];
   }
+  return [...children].sort((a, b) => a.position - b.position);
+}
 
-  const sorted = [...siblings].sort((a, b) => a.position - b.position);
+/** ID of the section containing `sectionId`, or `null` when it is top-level. */
+function getParentSectionId(sectionId: string): string | null {
+  const path = findSectionPath(editorState.draft.sections, sectionId);
+  if (!path) return null;
+  return getSectionByPath(editorState.draft.sections, path.slice(0, -1))?.id ?? null;
+}
 
-  // Remove the source from the list so before/after are computed correctly
-  const withoutSource = sorted.filter((s) => s.id !== sectionId);
-  const clampedIndex = Math.max(0, Math.min(newIndex, withoutSource.length));
+/** Number of levels in a section's subtree (1 = no subsections). */
+function sectionHeight(section: DraftSection): number {
+  return 1 + Math.max(
+    removedSubtreeHeights.get(section.id) ?? 0,
+    ...section.subsections.map(sectionHeight),
+  );
+}
 
-  // Compute new position based on neighbours in the filtered list
-  const before = clampedIndex > 0 ? withoutSource[clampedIndex - 1].position : null;
-  const after = clampedIndex < withoutSource.length ? withoutSource[clampedIndex].position : null;
+/**
+ * Whether a section may be placed under `newParentId` (`null` = top level):
+ * not inside itself, and within the maximum nesting depth.
+ */
+function canMoveSection(sectionId: string, newParentId: string | null): boolean {
+  const sections = editorState.draft.sections;
+  const path = findSectionPath(sections, sectionId);
+  const section = path && getSectionByPath(sections, path);
+  if (!section) return false;
+  if (newParentId === null || newParentId === getParentSectionId(sectionId)) return true;
 
-  const newPosition = computePosition(before, after);
+  const parentPath = findSectionPath(sections, newParentId);
+  if (!parentPath) return false;
+  if (newParentId === sectionId || findSectionPath(section.subsections, newParentId)) return false;
+  return parentPath.length + sectionHeight(section) <= maxMenuNestingDepth();
+}
 
-  // Update the section's position
-  produceSectionUpdate(path, (section) => {
-    section.position = newPosition;
-  });
+/** Reference to a section in an action, whether it is saved or still a draft. */
+function sectionRef(sectionId: string): EntityRef {
+  return isTempId(sectionId)
+    ? { CreatedByAction: findActionIndexForTempSection(sectionId) }
+    : { Existing: sectionId };
+}
+
+/**
+ * Move a section under `newParentId` (`null` = top level), at `newIndex` among
+ * its new siblings (sorted, not counting the section itself).
+ */
+function moveSection(sectionId: string, newParentId: string | null, newIndex: number): void {
+  if (!canMoveSection(sectionId, newParentId)) return;
+
+  const parentChanged = getParentSectionId(sectionId) !== newParentId;
+  const current = sortedChildSections(newParentId);
+  const siblings = current.filter((s) => s.id !== sectionId);
+  const index = Math.max(0, Math.min(newIndex, siblings.length));
+  if (!parentChanged && current[index]?.id === sectionId) return;
+
+  const newPosition = computePosition(
+    siblings[index - 1]?.position ?? null,
+    siblings[index]?.position ?? null,
+  );
+
+  // Usually only the moved section changes position; when there is no room
+  // left between its neighbours, the whole sibling list is spread out again.
+  const ids = siblings.map((s) => s.id);
+  ids.splice(index, 0, sectionId);
+  const positions = siblings.map((s) => s.position);
+  positions.splice(index, 0, newPosition);
+  const newPositions = new Map<string, number>(
+    needsRebalance(positions)
+      ? rebalancePositions(ids.length).map((position, i) => [ids[i], position])
+      : [[sectionId, newPosition]],
+  );
+
+  setEditorState(
+    produce((state) => {
+      const childrenOf = (parentPath: SectionPath): DraftSection[] =>
+        getSectionByPath(state.draft.sections, parentPath)?.subsections ?? state.draft.sections;
+
+      if (parentChanged) {
+        const path = findSectionPath(state.draft.sections, sectionId)!;
+        const [section] = childrenOf(path.slice(0, -1)).splice(path[path.length - 1], 1);
+        section.parent_id = newParentId;
+        // Looked up after the removal, which may have shifted the indices.
+        const parentPath = newParentId ? findSectionPath(state.draft.sections, newParentId)! : [];
+        childrenOf(parentPath).push(section);
+      }
+
+      const parentPath = newParentId ? findSectionPath(state.draft.sections, newParentId)! : [];
+      for (const section of childrenOf(parentPath)) {
+        section.position = newPositions.get(section.id) ?? section.position;
+      }
+    })
+  );
 
   setDirty(true);
 
-  if (!editorState.isNewMenu) {
-    const sectionRef = isTempId(sectionId)
-      ? ({ CreatedByAction: findActionIndexForTempSection(sectionId) } as const)
-      : ({ Existing: sectionId } as const);
-
-    pushAction({
-      ChangePositionSection: {
-        section_id: sectionRef,
-        position: newPosition,
-      },
-    });
+  if (!editorState.isNewMenu && editorState.draft.id) {
+    if (parentChanged) {
+      pushAction({
+        ChangeSectionForSubSection: {
+          subsection_id: sectionRef(sectionId),
+          // The menu itself stands for the top level.
+          section_id: newParentId ? sectionRef(newParentId) : { Existing: editorState.draft.id },
+        },
+      });
+    }
+    for (const [id, position] of newPositions) {
+      pushAction({ ChangePositionSection: { section_id: sectionRef(id), position } });
+    }
   }
+}
+
+/** Apply a drag-and-drop: place a section before, after or inside another. */
+function dropSection(sectionId: string, targetId: string, placement: SectionPlacement): void {
+  if (placement === "inside") {
+    moveSection(sectionId, targetId, Infinity);
+    return;
+  }
+  const parentId = getParentSectionId(targetId);
+  const targetIndex = sortedChildSections(parentId)
+    .filter((s) => s.id !== sectionId)
+    .findIndex((s) => s.id === targetId);
+  if (targetIndex < 0) return;
+  moveSection(sectionId, parentId, placement === "after" ? targetIndex + 1 : targetIndex);
+}
+
+/** Move a subsection to the top level, right after the section it was in. */
+function moveSectionToTopLevel(sectionId: string): void {
+  const path = findSectionPath(editorState.draft.sections, sectionId);
+  if (!path || path.length === 1) return;
+  dropSection(sectionId, editorState.draft.sections[path[0]].id, "after");
+}
+
+/** Sections that can receive `sectionId`, in display order, excluding its current parent. */
+function sectionDestinations(sectionId: string): { id: string; label: string }[] {
+  const currentParentId = getParentSectionId(sectionId);
+  const collect = (parentId: string | null, prefix: string): { id: string; label: string }[] =>
+    sortedChildSections(parentId).flatMap((s) => {
+      const label = prefix + s.name;
+      const nested = collect(s.id, `${label} › `);
+      return s.id !== currentParentId && canMoveSection(sectionId, s.id)
+        ? [{ id: s.id, label }, ...nested]
+        : nested;
+    });
+  return collect(null, "");
 }
 
 /**
@@ -1356,7 +1479,12 @@ export {
   removeItem,
 
   // Reordering
-  moveSectionToIndex,
+  canMoveSection,
+  getParentSectionId,
+  sectionDestinations,
+  moveSection,
+  dropSection,
+  moveSectionToTopLevel,
   moveItemToIndex,
 
   // Saving

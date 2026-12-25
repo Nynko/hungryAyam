@@ -7,12 +7,16 @@ import {
   removeSection,
   addItemToSection,
   updateSectionItem,
-  moveSectionToIndex,
+  canMoveSection,
+  getParentSectionId,
+  sectionDestinations,
+  moveSection,
+  moveSectionToTopLevel,
   moveItemToIndex,
 } from "@/stores/menuEditorStore";
 import SectionItemEditor from "./SectionItemEditor";
-import { setupSortableItem, setupSortableMonitor } from "@/lib/dnd";
-import type { SortableItemState } from "@/lib/dnd";
+import { setupSectionItem, setupSortableMonitor } from "@/lib/dnd";
+import type { SectionPlacement } from "@/lib/dnd";
 import DropIndicator from "./DropIndicator";
 
 /**
@@ -73,17 +77,13 @@ function collectAllItemNames(sections: DraftSection[]): string[] {
   return names;
 }
 
+/** "Move to…" option value for the top level (section IDs are never this). */
+const TOP_LEVEL = "__top__";
+
 interface SectionEditorProps {
   section: DraftSection;
   /** Current nesting depth (0 = top-level). */
   depth?: number;
-  /** Total number of siblings (for move up/down bounds). */
-  siblingCount: number;
-  /** Index of this section among its sorted siblings. */
-  sortedIndex: number;
-  /** Callback when user requests moving this section up/down. */
-  onMoveUp?: () => void;
-  onMoveDown?: () => void;
   /** Whether section-level drag-and-drop is enabled (default true). */
   draggable?: boolean;
   /** When true, only allow toggling item availability and adding items.
@@ -126,7 +126,17 @@ export default function SectionEditor(props: SectionEditorProps) {
   let sectionHandleRef!: HTMLSpanElement;
 
   const [sectionIsDragging, setSectionIsDragging] = createSignal(false);
-  const [sectionClosestEdge, setSectionClosestEdge] = createSignal<ReturnType<SortableItemState["closestEdge"]>>(null);
+  const [sectionPlacement, setSectionPlacement] = createSignal<SectionPlacement | null>(null);
+  const sectionDropEdge = () => {
+    switch (sectionPlacement()) {
+      case "before":
+        return "top";
+      case "after":
+        return "bottom";
+      default:
+        return null;
+    }
+  };
 
   // Set up this section as a draggable + drop target inside createEffect
   // so that onCleanup properly tears down listeners when the component unmounts.
@@ -135,23 +145,19 @@ export default function SectionEditor(props: SectionEditorProps) {
     const handle = sectionHandleRef;
     if (!el || !handle || !isDraggable()) return;
 
-    const state = setupSortableItem({
+    const state = setupSectionItem({
       element: el,
       dragHandle: handle,
-      getData: () => ({
-        type: "section" as const,
-        id: props.section.id,
-        parentId: props.section.parent_id,
-        index: props.sortedIndex,
-      }),
-      acceptType: "section",
-      // Only allow drops from sections with the same parent
-      canDrop: (src) => src.parentId === props.section.parent_id,
+      id: () => props.section.id,
+      isTopLevel: () => depth() === 0,
+      canPlaceBeside: (id) => canMoveSection(id, getParentSectionId(props.section.id)),
+      canPlaceInside: (id) => canMoveSection(id, props.section.id),
+      isParentOf: (id) => getParentSectionId(id) === props.section.id,
     });
 
     // Bridge the returned signals into our local ones
     createEffect(() => setSectionIsDragging(state.isDragging()));
-    createEffect(() => setSectionClosestEdge(state.closestEdge()));
+    createEffect(() => setSectionPlacement(state.placement()));
 
     onCleanup(state.cleanup);
   });
@@ -163,19 +169,6 @@ export default function SectionEditor(props: SectionEditorProps) {
       canMonitor: (src) => src.sectionId === props.section.id,
       onReorder: (sourceId, _sourceIndex, destinationIndex) => {
         moveItemToIndex(props.section.id, sourceId, destinationIndex);
-      },
-    });
-    onCleanup(cleanup);
-  });
-
-  // Set up subsection reorder monitor for this section's subsections
-  onMount(() => {
-    const cleanup = setupSortableMonitor({
-      type: "section",
-      // Only handle subsections whose parent is this section
-      canMonitor: (src) => src.parentId === props.section.id,
-      onReorder: (sourceId, _sourceIndex, destinationIndex) => {
-        moveSectionToIndex(sourceId, destinationIndex);
       },
     });
     onCleanup(cleanup);
@@ -310,6 +303,25 @@ export default function SectionEditor(props: SectionEditorProps) {
     setShowAddSubsection(false);
   };
 
+  // ── Move to another level or parent ────────────────────────────
+  const destinations = createMemo(() =>
+    props.availabilityOnly ? [] : sectionDestinations(props.section.id)
+  );
+  const canMoveElsewhere = () => depth() > 0 || destinations().length > 0;
+  const moveTitle = () => {
+    if (canMoveElsewhere()) return "Move to another section or level";
+    return props.section.subsections.length > 0
+      ? "Move its subsections out first: menus can't be nested any deeper"
+      : "No other section can receive this one";
+  };
+
+  const handleMoveTo = (select: HTMLSelectElement) => {
+    const destination = select.value;
+    select.value = "";
+    if (destination === TOP_LEVEL) moveSectionToTopLevel(props.section.id);
+    else if (destination) moveSection(props.section.id, destination, Infinity);
+  };
+
   // ── Remove section ─────────────────────────────────────────────
   const handleRemove = () => {
     if (confirmRemove()) {
@@ -354,9 +366,10 @@ export default function SectionEditor(props: SectionEditorProps) {
         "border-left": `4px solid ${borderColor()}`,
         opacity: sectionIsDragging() ? "0.4" : props.section.is_active ? "1" : "0.6",
         "margin-left": depth() > 0 ? "0.75rem" : "0",
+        outline: sectionPlacement() === "inside" ? "2px solid hsl(204, 86%, 53%)" : "none",
       }}
     >
-      <DropIndicator edge={sectionClosestEdge()} gap="1rem" />
+      <DropIndicator edge={sectionDropEdge()} gap="1rem" />
       {/* ── Section header ──────────────────────────────────── */}
       <div class="is-flex is-justify-content-space-between is-align-items-flex-start">
         {/* Left: drag handle + name + badges */}
@@ -366,7 +379,7 @@ export default function SectionEditor(props: SectionEditorProps) {
             ref={(el) => { sectionHandleRef = el; }}
             class="drag-handle has-text-grey-light mr-2"
             style={{ "font-size": "1.1rem" }}
-            title="Drag to reorder"
+            title="Drag to reorder, or onto another section to nest it"
           >
             ⠿
           </span>
@@ -453,6 +466,26 @@ export default function SectionEditor(props: SectionEditorProps) {
 
         {/* Right: controls */}
         <div class="is-flex is-align-items-center ml-3" style={{ "flex-shrink": "0" }}>
+          {/* Move to… (hidden in availabilityOnly) */}
+          <Show when={!props.availabilityOnly}>
+            <div class="select is-small mr-1" title={moveTitle()}>
+              <select
+                aria-label={`Move section ${props.section.name}`}
+                style={{ width: "7.5rem" }}
+                disabled={!canMoveElsewhere()}
+                onChange={(e) => handleMoveTo(e.currentTarget)}
+              >
+                <option value="">Move to…</option>
+                <Show when={depth() > 0}>
+                  <option value={TOP_LEVEL}>Top level</option>
+                </Show>
+                <For each={destinations()}>
+                  {(d) => <option value={d.id}>{d.label}</option>}
+                </For>
+              </select>
+            </div>
+          </Show>
+
           {/* Toggle active (hidden in availabilityOnly) */}
           <Show when={!props.availabilityOnly}>
             <button
@@ -814,16 +847,12 @@ export default function SectionEditor(props: SectionEditorProps) {
         <Show when={sortedSubsections().length > 0}>
           <div class="mt-4">
             <For each={sortedSubsections()}>
-              {(subsection, index) => (
+              {(subsection) => (
                 <SectionEditor
                   section={subsection}
                   depth={depth() + 1}
-                  siblingCount={sortedSubsections().length}
-                  sortedIndex={index()}
                   draggable={!props.availabilityOnly}
                   availabilityOnly={props.availabilityOnly}
-                  onMoveUp={() => moveSectionToIndex(subsection.id, index() - 1)}
-                  onMoveDown={() => moveSectionToIndex(subsection.id, index() + 1)}
                 />
               )}
             </For>

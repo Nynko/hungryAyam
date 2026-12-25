@@ -20,10 +20,10 @@ import {
   initFromScan,
   fetchAndLoadMenu,
   addSection,
-  moveSectionToIndex,
+  dropSection,
 } from "@/stores/menuEditorStore";
 import { isAuthenticated, isEditor } from "@/stores/authStore";
-import { setupSortableMonitor } from "@/lib/dnd";
+import { setupSectionMonitor } from "@/lib/dnd";
 
 // ── Data fetchers ─────────────────────────────────────────────────
 
@@ -81,18 +81,8 @@ export default function MenuEditor() {
   onMount(() => window.addEventListener("beforeunload", handleBeforeUnload));
   onCleanup(() => window.removeEventListener("beforeunload", handleBeforeUnload));
 
-  // ── Drag-and-drop monitor for top-level sections ────────────────
-  onMount(() => {
-    const cleanup = setupSortableMonitor({
-      type: "section",
-      // Only handle top-level sections (parentId === null)
-      canMonitor: (src) => src.parentId === null,
-      onReorder: (sourceId, _sourceIndex, destinationIndex) => {
-        moveSectionToIndex(sourceId, destinationIndex);
-      },
-    });
-    onCleanup(cleanup);
-  });
+  // ── Drag-and-drop monitor for sections, at every level ──────────
+  onMount(() => onCleanup(setupSectionMonitor(dropSection)));
 
   // ── Handlers ────────────────────────────────────────────────────
 
@@ -262,16 +252,12 @@ export default function MenuEditor() {
             {/* Sections list */}
             <Show when={sortedSections().length > 0}>
               <For each={sortedSections()}>
-                {(section, index) => (
+                {(section) => (
                   <SectionEditor
                     section={section}
                     depth={0}
-                    siblingCount={sortedSections().length}
-                    sortedIndex={index()}
                     draggable={!availabilityOnly()}
                     availabilityOnly={availabilityOnly()}
-                    onMoveUp={() => moveSectionToIndex(section.id, index() - 1)}
-                    onMoveDown={() => moveSectionToIndex(section.id, index() + 1)}
                   />
                 )}
               </For>

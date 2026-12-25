@@ -33,13 +33,6 @@ export type { Edge };
 
 // ─── Drag data types ──────────────────────────────────────────────
 
-export interface SectionDragData {
-  type: "section";
-  id: string;
-  parentId: string | null;
-  index: number;
-}
-
 export interface ItemDragData {
   type: "item";
   id: string;
@@ -53,13 +46,9 @@ export interface SlotDragData {
   index: number;
 }
 
-export type DragData = SectionDragData | ItemDragData | SlotDragData;
+export type DragData = ItemDragData | SlotDragData;
 
 // ─── Type guards ──────────────────────────────────────────────────
-
-export function isSectionDragData(data: Record<string, unknown>): boolean {
-  return data.type === "section" && typeof data.id === "string";
-}
 
 export function isItemDragData(data: Record<string, unknown>): boolean {
   return data.type === "item" && typeof data.id === "string" && typeof data.sectionId === "string";
@@ -262,4 +251,121 @@ export function setupSortableMonitor(config: SortableMonitorConfig): () => void 
   });
 
   return cleanup;
+}
+
+// ─── Sections: reorder, nest and un-nest ──────────────────────────
+
+/** Where a dragged section lands relative to the section it is dropped on. */
+export type SectionPlacement = "before" | "after" | "inside";
+
+export interface SectionItemConfig {
+  element: HTMLElement;
+  dragHandle: HTMLElement;
+  /** ID of this section. */
+  id: () => string;
+  /** Whether this section is top-level. */
+  isTopLevel: () => boolean;
+  /** Whether the dragged section may be placed next to this one. */
+  canPlaceBeside: (sourceId: string) => boolean;
+  /** Whether the dragged section may become a subsection of this one. */
+  canPlaceInside: (sourceId: string) => boolean;
+  /** Whether the dragged section is already a direct subsection of this one. */
+  isParentOf: (sourceId: string) => boolean;
+}
+
+export interface SectionItemState {
+  isDragging: () => boolean;
+  /** Where the dragged section would land, `null` when not hovering this one. */
+  placement: () => SectionPlacement | null;
+  cleanup: () => void;
+}
+
+/** Tallest edge zone (px) that means "before"/"after" rather than "inside". */
+const MAX_EDGE_ZONE = 32;
+
+function computeSectionPlacement(
+  config: SectionItemConfig,
+  sourceId: string,
+  clientY: number,
+): SectionPlacement | null {
+  const { top, height } = config.element.getBoundingClientRect();
+  const y = clientY - top;
+  const edgeZone = Math.min(height / 4, MAX_EDGE_ZONE);
+
+  if (y < edgeZone) return "before";
+  if (y > height - edgeZone) return "after";
+  // Over the body of its own parent: not a move.
+  if (config.isParentOf(sourceId)) return null;
+  if (config.canPlaceInside(sourceId)) return "inside";
+  return y < height / 2 ? "before" : "after";
+}
+
+/** Read the placement from a section drop target's data. */
+function placementOn(data: Record<string | symbol, unknown>, clientY: number) {
+  return (data.placementAt as (clientY: number) => SectionPlacement | null)(clientY);
+}
+
+/**
+ * Wire up a section as draggable and as a drop target for other sections, at
+ * any level. Same cleanup contract as `setupSortableItem`.
+ */
+export function setupSectionItem(config: SectionItemConfig): SectionItemState {
+  const [isDragging, setIsDragging] = createSignal(false);
+  const [placement, setPlacement] = createSignal<SectionPlacement | null>(null);
+
+  const cleanup = combine(
+    draggable({
+      element: config.element,
+      dragHandle: config.dragHandle,
+      getInitialData: () => ({ type: "section", id: config.id() }),
+      onDragStart: () => setIsDragging(true),
+      onDrop: () => setIsDragging(false),
+    }),
+    dropTargetForElements({
+      element: config.element,
+      canDrop: ({ source }) =>
+        source.data.type === "section" &&
+        source.data.id !== config.id() &&
+        config.canPlaceBeside(source.data.id as string),
+      // A sticky target keeps the data it had when the pointer left it, so
+      // expose a function to get the placement for the live pointer position.
+      getData: ({ source }) => ({
+        type: "section",
+        id: config.id(),
+        placementAt: (clientY: number) =>
+          computeSectionPlacement(config, source.data.id as string, clientY),
+      }),
+      // Stickiness covers the gaps between top-level sections. A sticky
+      // subsection would never let go in favour of the section around it.
+      getIsSticky: () => config.isTopLevel(),
+      onDropTargetChange: ({ self, location }) => {
+        if (location.current.dropTargets[0]?.element !== self.element) setPlacement(null);
+      },
+      onDrag: ({ self, location }) => {
+        // Sections are nested drop targets: only the innermost one reacts.
+        const isInnermost = location.current.dropTargets[0]?.element === self.element;
+        setPlacement(isInnermost ? placementOn(self.data, location.current.input.clientY) : null);
+      },
+      onDragLeave: () => setPlacement(null),
+      onDrop: () => setPlacement(null),
+    }),
+  );
+
+  return { isDragging, placement, cleanup };
+}
+
+/** Listen for section drops at any level. Returns a cleanup function. */
+export function setupSectionMonitor(
+  onMove: (sourceId: string, targetId: string, placement: SectionPlacement) => void,
+): () => void {
+  return monitorForElements({
+    canMonitor: ({ source }) => source.data.type === "section",
+    onDrop: ({ source, location }) => {
+      const target = location.current.dropTargets[0];
+      if (!target) return;
+      const placement = placementOn(target.data, location.current.input.clientY);
+      if (!placement) return;
+      onMove(source.data.id as string, target.data.id as string, placement);
+    },
+  });
 }

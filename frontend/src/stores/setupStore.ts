@@ -3,6 +3,8 @@ import { AppSetupRequest } from "@bindings/AppSetupRequest"
 
 // ── State ─────────────────────────────────────────────────────────
 const [setupCompleted, setSetupCompleted] = createSignal<boolean | null>(null);
+/** Maximum nesting depth for menu sections (1 = no subsections). */
+const [maxMenuNestingDepth, setMaxMenuNestingDepth] = createSignal(2);
 const [setupLoading, setSetupLoading] = createSignal(false);
 const [setupError, setSetupError] = createSignal<string | null>(null);
 
@@ -26,6 +28,9 @@ async function checkSetupStatus(): Promise<boolean> {
     if (json.success && json.data != null) {
       const completed = json.data.completed as boolean;
       setSetupCompleted(completed);
+      if (typeof json.data.max_menu_nesting_depth === "number") {
+        setMaxMenuNestingDepth(json.data.max_menu_nesting_depth);
+      }
       return completed;
     } else {
       throw new Error(json.error ?? "Unexpected response from /setup");
@@ -89,6 +94,7 @@ function clearSetupError(): void {
 
 export {
   setupCompleted,
+  maxMenuNestingDepth,
   setupLoading,
   setupError,
   checkSetupStatus,

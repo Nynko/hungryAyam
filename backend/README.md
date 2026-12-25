@@ -76,7 +76,7 @@ All routes are prefixed with `/api/`, except the first-run `/setup`.
 | Group | Key endpoints |
 |---|---|
 | **Auth** | `POST /auth/guest`, `POST /auth/login`, `POST /auth/register`, `GET /auth/me`, `POST /auth/logout` |
-| **Admin** | User management, role assignment, magic link generation, editor domain config |
+| **Admin** | User management, role assignment, magic link generation |
 | **Restaurants** | CRUD + active listing |
 | **Items & Tags** | CRUD, batch create, restaurant-scoped listing |
 | **Menus** | CRUD with sections & items, permanent vs. non-permanent menus |
@@ -117,9 +117,13 @@ All routes are prefixed with `/api/`, except the first-run `/setup`.
 
 A shared site password (SHA-256 hashed, stored in `app_settings`) lets external visitors access the app. Grants a `site_access` cookie (365 days). Shareable magic links supported.
 
-### Editor eligibility
+### Editor role
 
-Only password-authenticated users can become editors. An email domain restriction can optionally be enforced (configurable by admins).
+Only an admin grants the Editor (or Admin) role, from the Admin page. Only password-authenticated users can have a role.
+
+### Audit trail
+
+Every status change of an order session is recorded in `order_session_status_changes` with who made it: a user, a visitor who only passed the site password, the scheduler, or the iPhone Shortcut. `updated_by` columns hold a real user, or `NULL` when the change was not made by one.
 
 ---
 

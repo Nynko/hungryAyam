@@ -23,7 +23,8 @@ pub struct OrderSessionRow {
     pub created_at: DateTime<Utc>,
     pub created_by: Uuid,
     pub updated_at: DateTime<Utc>,
-    pub updated_by: Uuid,
+    /// `None` when the last change was not made by a user.
+    pub updated_by: Option<Uuid>,
 }
 
 /// OrderRow — maps to the `orders` table joined with `order_sessions` for `restaurant_id`.

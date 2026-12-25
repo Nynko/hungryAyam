@@ -54,5 +54,6 @@ pub struct MenuSectionItemRow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub created_by: Uuid,
-    pub updated_by: Uuid,
+    /// `None` when last reset by the scheduler.
+    pub updated_by: Option<Uuid>,
 }

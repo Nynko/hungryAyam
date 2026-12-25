@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod actor;
 pub mod auth;
 pub mod email;
 pub mod name;

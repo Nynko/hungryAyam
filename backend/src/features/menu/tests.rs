@@ -215,6 +215,43 @@ async fn test_create_empty_menu(pool: PgPool) {
     assert!(data["sections"].as_array().unwrap().is_empty());
 }
 
+/// Log in a new user with the plain `User` role; returns its session token.
+async fn user_token(pool: &PgPool) -> String {
+    let user_id: Uuid =
+        sqlx::query_scalar("INSERT INTO users (name, auth_method, role) VALUES ('guest', 'NameWithCookie', 'User') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO user_sessions (user_id, token, expires_at) \
+         VALUES ($1, gen_random_uuid()::text, NOW() + INTERVAL '1 day') \
+         RETURNING token",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn test_create_and_update_menu_require_editor(pool: PgPool) {
+    let (_user_id, restaurant_id, editor_token) = seed(&pool).await;
+    let guest_token = user_token(&pool).await;
+    let router = app(pool);
+
+    let (status, _body) = post_auth(&router, "/api/menus", full_menu_json(restaurant_id), &guest_token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let created = create_menu(&router, restaurant_id, &editor_token).await;
+    let menu_id = created["id"].as_str().unwrap();
+    let update = json!({
+        "menu_id": menu_id,
+        "actions": [{ "UpdateMenu": { "id": menu_id, "name": "Hijacked" } }]
+    });
+    let (status, _body) = post_auth(&router, "/api/update-menu", update, &guest_token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 #[sqlx::test]
 async fn test_create_menu_with_sections_and_items(pool: PgPool) {
     let (_user_id, restaurant_id, token) = seed(&pool).await;

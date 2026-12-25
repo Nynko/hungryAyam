@@ -8,7 +8,7 @@ use crate::types::email::parse_email;
 use uuid::Uuid;
 
 use crate::{
-    auth::middleware::{AdminUser, AuthUser, SiteAccess},
+    auth::middleware::{AdminUser, SiteAccess},
     features::user::{
         dto::{CreateUserRequest, UpdateUserRequest},
         domain::User,
@@ -96,13 +96,13 @@ pub async fn list_users(
     Ok(ApiJson(ApiResponse::success(users)))
 }
 
-/// Update a user's name and/or email (ID provided in request body).
+/// Update a user's name and/or email (ID provided in request body), admin only.
 ///
 /// Does NOT update auth_method, password_hash, or role — those are
-/// changed through dedicated admin endpoints.
-/// Requires authenticated user.
+/// changed through dedicated admin endpoints. Users change their own name
+/// through `PUT /api/auth/profile/name`.
 pub async fn update_user(
-    AuthUser(_user): AuthUser,
+    AdminUser(_admin): AdminUser,
     State(app_state): State<AppState>,
     ApiJson(request): ApiJson<UpdateUserRequest>,
 ) -> Result<ApiJson<ApiResponse<User>>, ApiError> {

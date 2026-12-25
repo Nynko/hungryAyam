@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE order_sessions\n            SET status     = $1,\n                updated_at = NOW(),\n                updated_by = $3\n            WHERE id = $2\n              AND status = ANY($4)\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
+  "query": "\n            UPDATE order_sessions\n            SET status     = $1,\n                updated_at = NOW(),\n                updated_by = $3\n            WHERE id = $2\n              AND status = ANY($4)\n              AND ($5::timestamptz IS NULL OR COALESCE(pickup_time, end_date) = $5)\n            RETURNING\n                id,\n                restaurant_id,\n                start_date,\n                end_date,\n                pickup_time,\n                allow_late,\n                status as \"status: OrderSessionStatus\",\n                created_at,\n                created_by,\n                updated_at,\n                updated_by\n            ",
   "describe": {
     "columns": [
       {
@@ -64,7 +64,8 @@
         "Int2",
         "Uuid",
         "Uuid",
-        "Int2Array"
+        "Int2Array",
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -78,8 +79,8 @@
       false,
       false,
       false,
-      false
+      true
     ]
   },
-  "hash": "621dabaae3b9e9c943c7a93059dca5bbe1e306f0930b2c331ddab1794d3a13b8"
+  "hash": "dc219878b8aaaf4d3f741f2e558f2c09ad2db000c7ed20e6a77629ed45ad981c"
 }

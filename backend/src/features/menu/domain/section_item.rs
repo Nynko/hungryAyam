@@ -26,8 +26,9 @@ pub struct MenuSectionItem {
     // pub updated_at: DateTime<Utc>,
     #[derived_domain_ignore]
     pub created_by: Uuid,
+    /// `None` when last reset by the scheduler.
     #[derived_domain_ignore]
-    pub updated_by: Uuid,
+    pub updated_by: Option<Uuid>,
     #[derived_nested]
     pub item: Item,
 }

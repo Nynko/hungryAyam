@@ -136,10 +136,10 @@ async fn event(pool: &PgPool, sig: &str) -> (bool, i32, Option<String>) {
 #[sqlx::test]
 async fn fallback_sends_when_received_but_not_confirmed(pool: PgPool) {
     let (client, mock, base) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     let sig = seed_event(&pool, session_id, 7 * 60, Some(6 * 60)).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     let requests = mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
@@ -172,17 +172,17 @@ async fn fallback_sends_when_received_but_not_confirmed(pool: PgPool) {
     assert_eq!(chat, vec![("outgoing".into(), "Commande pour 12:15".into(), "ovh".into())]);
 
     // Second run is a no-op
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }
 
 #[sqlx::test]
 async fn fallback_sends_when_email_never_received(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Requested).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Requested).await;
     let sig = seed_event(&pool, session_id, 7 * 60, None).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
     assert_eq!(event(&pool, &sig).await, (true, 1, None));
@@ -192,12 +192,12 @@ async fn fallback_sends_when_email_never_received(pool: PgPool) {
 #[sqlx::test]
 async fn fallback_waits_before_deadline(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     // Received 2 min ago (deadline 5 min) and an unreceived one sent 5 min ago (deadline 6 min)
     seed_event(&pool, session_id, 3 * 60, Some(2 * 60)).await;
     seed_event(&pool, session_id, 5 * 60, None).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     assert!(mock.requests.lock().unwrap().is_empty());
     assert_eq!(session_status(&pool, session_id).await, OrderSessionStatus::Closed.as_i16());
@@ -211,10 +211,10 @@ async fn fallback_waits_before_deadline(pool: PgPool) {
 #[sqlx::test]
 async fn fallback_skips_sessions_already_handled(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
     seed_event(&pool, session_id, 10 * 60, Some(9 * 60)).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -222,10 +222,10 @@ async fn fallback_skips_sessions_already_handled(pool: PgPool) {
 #[sqlx::test]
 async fn fallback_skips_stale_events(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     seed_event(&pool, session_id, 2 * 60 * 60, None).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -234,10 +234,10 @@ async fn fallback_skips_stale_events(pool: PgPool) {
 async fn fallback_records_error_and_retries_later(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
     *mock.fail.lock().unwrap() = true;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     let sig = seed_event(&pool, session_id, 7 * 60, None).await;
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
     let (sent, attempts, error) = event(&pool, &sig).await;
     assert!(!sent);
     assert_eq!(attempts, 1);
@@ -245,7 +245,7 @@ async fn fallback_records_error_and_retries_later(pool: PgPool) {
     assert_eq!(session_status(&pool, session_id).await, OrderSessionStatus::Closed.as_i16());
 
     // Immediate re-run: within the retry delay, nothing is sent
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 
     // After the retry delay, OVH is back up → sent
@@ -254,7 +254,7 @@ async fn fallback_records_error_and_retries_later(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
     assert_eq!(event(&pool, &sig).await, (true, 2, None));
     assert_eq!(session_status(&pool, session_id).await, OrderSessionStatus::SmsSent.as_i16());
 }
@@ -262,11 +262,11 @@ async fn fallback_records_error_and_retries_later(pool: PgPool) {
 #[sqlx::test]
 async fn fallback_gives_up_on_invalid_phone(pool: PgPool) {
     let (client, mock, _) = mock_ovh().await;
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     let sig = seed_event(&pool, session_id, 7 * 60, None).await;
     sqlx::query("UPDATE notification_events SET phone = '—'").execute(&pool).await.unwrap();
 
-    run_sms_fallback(&pool, user_id, Some(&client)).await.unwrap();
+    run_sms_fallback(&pool, Some(&client)).await.unwrap();
 
     assert!(mock.requests.lock().unwrap().is_empty());
     let (sent, attempts, error) = event(&pool, &sig).await;
@@ -277,10 +277,10 @@ async fn fallback_gives_up_on_invalid_phone(pool: PgPool) {
 
 #[sqlx::test]
 async fn fallback_without_ovh_config_leaves_session_untouched(pool: PgPool) {
-    let (user_id, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
+    let (_, session_id) = seed_session(&pool, OrderSessionStatus::Closed).await;
     let sig = seed_event(&pool, session_id, 7 * 60, None).await;
 
-    run_sms_fallback(&pool, user_id, None).await.unwrap();
+    run_sms_fallback(&pool, None).await.unwrap();
 
     assert_eq!(event(&pool, &sig).await, (false, 0, None));
     assert_eq!(session_status(&pool, session_id).await, OrderSessionStatus::Closed.as_i16());
@@ -369,12 +369,12 @@ async fn set_times(pool: &PgPool, id: Uuid, pickup: Option<chrono::DateTime<chro
 
 #[sqlx::test]
 async fn confirmed_session_stays_active_until_the_end_of_the_day(pool: PgPool) {
-    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let (_, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
     let now = chrono::Utc::now();
 
     // Pickup just passed (no settings row: UTC day)
     set_times(&pool, id, Some(now), now).await;
-    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    super::run_session_auto_finish(&pool).await.unwrap();
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
 
     // ...and the scheduler doesn't spin until midnight
@@ -386,27 +386,44 @@ async fn confirmed_session_stays_active_until_the_end_of_the_day(pool: PgPool) {
     // Pickup was yesterday
     let yesterday = now - chrono::Duration::days(1);
     set_times(&pool, id, Some(yesterday), yesterday).await;
-    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    super::run_session_auto_finish(&pool).await.unwrap();
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Finished.as_i16());
+
+    // Recorded as the scheduler's doing, not a user's
+    let (actor, user_id): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT actor, user_id FROM order_session_status_changes WHERE session_id = $1 AND status = $2",
+    )
+    .bind(id)
+    .bind(OrderSessionStatus::Finished.as_i16())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((actor.as_str(), user_id), ("scheduler", None));
+    let updated_by: Option<Uuid> = sqlx::query_scalar("SELECT updated_by FROM order_sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(updated_by, None);
 }
 
 #[sqlx::test]
 async fn session_without_pickup_time_finishes_after_its_closing_day(pool: PgPool) {
-    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let (_, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
     let now = chrono::Utc::now();
 
     set_times(&pool, id, None, now).await;
-    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    super::run_session_auto_finish(&pool).await.unwrap();
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
 
     set_times(&pool, id, None, now - chrono::Duration::days(1)).await;
-    super::run_session_auto_finish(&pool, user_id).await.unwrap();
+    super::run_session_auto_finish(&pool).await.unwrap();
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Finished.as_i16());
 }
 
 #[sqlx::test]
 async fn auto_finish_ignores_sessions_changed_since_they_were_read(pool: PgPool) {
-    let (user_id, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
+    let (_, id) = seed_session(&pool, OrderSessionStatus::Confirmed).await;
     let now = chrono::Utc::now();
     let yesterday = now - chrono::Duration::days(1);
     set_times(&pool, id, Some(yesterday), yesterday).await;
@@ -414,12 +431,12 @@ async fn auto_finish_ignores_sessions_changed_since_they_were_read(pool: PgPool)
 
     // Pickup moved to tomorrow in the meantime
     set_times(&pool, id, Some(now + chrono::Duration::days(1)), now).await;
-    assert!(!super::finish_session(&pool, &candidate, user_id).await.unwrap());
+    assert!(!super::finish_session(&pool, &candidate).await.unwrap());
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Confirmed.as_i16());
 
     // Cancelled in the meantime
     set_times(&pool, id, Some(yesterday), yesterday).await;
     sqlx::query("UPDATE order_sessions SET status = 2").execute(&pool).await.unwrap();
-    assert!(!super::finish_session(&pool, &candidate, user_id).await.unwrap());
+    assert!(!super::finish_session(&pool, &candidate).await.unwrap());
     assert_eq!(session_status(&pool, id).await, OrderSessionStatus::Cancelled.as_i16());
 }

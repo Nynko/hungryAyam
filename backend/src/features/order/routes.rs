@@ -24,7 +24,7 @@ use crate::{
         service::aggregate_session_summary,
     },
     state::AppState,
-    types::response::ApiResponse,
+    types::{actor::Actor, response::ApiResponse},
 };
 
 pub fn order_routes() -> Router<AppState> {
@@ -169,18 +169,13 @@ pub async fn delete_session(
     }
 }
 
-/// Resolve a user ID for `updated_by` audit fields on session state transitions.
-/// Uses the authenticated user's ID when available; falls back to the first user
-/// in the database (same system-user fallback used by the scheduler).
-async fn resolve_user_id(auth: Option<AuthUser>, db: &sqlx::PgPool) -> Result<Uuid, ApiError> {
-    if let Some(AuthUser(user)) = auth {
-        return Ok(user.id);
+/// Who is making a session transition, for the audit trail: the logged-in
+/// user, or a visitor who only passed the site password.
+fn actor_of(auth: Option<AuthUser>) -> Actor {
+    match auth {
+        Some(AuthUser(user)) => Actor::User(user.id),
+        None => Actor::Visitor,
     }
-    sqlx::query_scalar!(r#"SELECT id FROM users ORDER BY created_at ASC LIMIT 1"#)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .ok_or_else(|| ApiError::Internal("No users in database".to_string()))
 }
 
 /// Cancel an order session
@@ -190,10 +185,9 @@ pub async fn cancel_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .cancel_session(id, user_id)
+        .cancel_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -208,10 +202,9 @@ pub async fn close_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .close_session(id, user_id)
+        .close_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -269,10 +262,9 @@ pub async fn request_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .request_session(id, user_id)
+        .request_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
 
@@ -330,10 +322,9 @@ pub async fn mark_sms_sent_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .mark_sms_sent(id, user_id)
+        .mark_sms_sent(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -348,10 +339,9 @@ pub async fn confirm_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .confirm_session(id, user_id)
+        .confirm_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -366,10 +356,9 @@ pub async fn finish_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .finish_session(id, user_id)
+        .finish_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -384,10 +373,9 @@ pub async fn reopen_session(
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
-    let user_id = resolve_user_id(auth, &app_state.db).await?;
     let session = app_state
         .order_service
-        .reopen_session(id, user_id)
+        .reopen_session(id, actor_of(auth))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {

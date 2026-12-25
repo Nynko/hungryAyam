@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 use sqlx::PgPool;
 
-use crate::types::role::UserRole;
+use crate::types::{actor::Actor, role::UserRole};
 use crate::features::offer::service::OfferService;
 use crate::features::order::{
     domain::{
@@ -475,7 +475,7 @@ impl OrderService {
     pub async fn cancel_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -505,7 +505,7 @@ impl OrderService {
                     OrderSessionStatus::Confirmed,
                 ],
                 OrderSessionStatus::Cancelled,
-                user_id,
+                actor,
             )
             .await?;
         // Wake the scheduler — it can skip this cancelled session now.
@@ -519,7 +519,7 @@ impl OrderService {
     pub async fn close_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -539,7 +539,7 @@ impl OrderService {
                 session_id,
                 &[OrderSessionStatus::Open],
                 OrderSessionStatus::Closed,
-                user_id,
+                actor,
             )
             .await?;
         // Wake the scheduler — it can skip this closed session now.
@@ -554,7 +554,7 @@ impl OrderService {
     pub async fn request_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -574,7 +574,7 @@ impl OrderService {
                 session_id,
                 &[OrderSessionStatus::Closed],
                 OrderSessionStatus::Requested,
-                user_id,
+                actor,
             )
             .await
     }
@@ -586,7 +586,7 @@ impl OrderService {
     pub async fn mark_sms_sent(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -606,7 +606,7 @@ impl OrderService {
                 session_id,
                 &[OrderSessionStatus::Closed, OrderSessionStatus::Requested],
                 OrderSessionStatus::SmsSent,
-                user_id,
+                actor,
             )
             .await
     }
@@ -619,7 +619,7 @@ impl OrderService {
     pub async fn confirm_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -647,7 +647,7 @@ impl OrderService {
                     OrderSessionStatus::SmsSent,
                 ],
                 OrderSessionStatus::Confirmed,
-                user_id,
+                actor,
             )
             .await
     }
@@ -659,7 +659,7 @@ impl OrderService {
     pub async fn finish_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -679,7 +679,7 @@ impl OrderService {
                 session_id,
                 &[OrderSessionStatus::Confirmed],
                 OrderSessionStatus::Finished,
-                user_id,
+                actor,
             )
             .await
     }
@@ -690,7 +690,7 @@ impl OrderService {
     pub async fn reopen_session(
         &self,
         session_id: Uuid,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
@@ -710,7 +710,7 @@ impl OrderService {
                 session_id,
                 &[OrderSessionStatus::Closed],
                 OrderSessionStatus::Open,
-                user_id,
+                actor,
             )
             .await?;
         // Wake the scheduler — a reopened session may need auto-close tracking.
@@ -983,11 +983,11 @@ impl OrderService {
         session_id: Uuid,
         from: &[OrderSessionStatus],
         to: OrderSessionStatus,
-        user_id: Uuid,
+        actor: Actor,
     ) -> Result<Option<OrderSession>> {
         let session = self
             .repository
-            .set_session_status(session_id, from, to, user_id)
+            .set_session_status(session_id, from, to, actor)
             .await?
             .ok_or_else(session_changed)?;
         Ok(Some(session))

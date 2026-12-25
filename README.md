@@ -68,9 +68,9 @@ HungryAyam/
 
 ## Access model
 
-- **Site password** — a shared password gates access to the whole app
+- **Site password** — a shared password gates ordering and managing; menus, sessions, orders and statistics can be read without it
 - **Guests** — enter the site password, pick a name, and start ordering. No registration.
-- **Password users** — guests can upgrade to a named account. Admins can grant Editor or Admin roles to unlock management features.
+- **Password users** — guests can upgrade to a named account. Only an admin can grant the Editor or Admin role, which unlocks management features.
 
 ---
 

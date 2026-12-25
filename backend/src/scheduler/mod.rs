@@ -36,10 +36,13 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::features::{
-    email::EmailService,
-    order::domain::order_session::OrderSessionStatus,
-    sms::OvhSmsClient,
+use crate::{
+    features::{
+        email::EmailService,
+        order::{domain::order_session::OrderSessionStatus, repository::OrderRepository},
+        sms::OvhSmsClient,
+    },
+    types::actor::Actor,
 };
 
 /// Maximum time the scheduler will sleep before waking up to re-check.
@@ -61,16 +64,6 @@ const FALLBACK_MAX_AGE_SECS: i64 = 60 * 60;
 /// Interval between two checks of SMS received on the OVH account.
 const OVH_POLL_SECS: u64 = 60;
 
-/// Resolve a system user for `updated_by` fields on scheduler-initiated writes.
-/// Picks the first user in the database (typically the initial admin).
-async fn resolve_system_user(pool: &PgPool) -> Option<Uuid> {
-    sqlx::query_scalar!(r#"SELECT id FROM users ORDER BY created_at ASC LIMIT 1"#)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-}
-
 /// Spawn the background scheduler as a Tokio task.
 ///
 /// The scheduler runs indefinitely until the process exits. It uses the
@@ -84,18 +77,6 @@ pub fn spawn_scheduler(
 ) {
     tokio::spawn(async move {
         info!("Scheduler started (sleep_until + Notify pattern)");
-
-        // Wait for at least one user to exist (needed for updated_by)
-        let system_user = loop {
-            match resolve_system_user(&pool).await {
-                Some(uid) => break uid,
-                None => {
-                    warn!("Scheduler: no users in database yet, retrying in 30s…");
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
-            }
-        };
-        info!("Scheduler using system user: {}", system_user);
 
         let mut last_ovh_poll: Option<Instant> = None;
 
@@ -116,10 +97,10 @@ pub fn spawn_scheduler(
 
             // 1. Run any tasks that are currently due
             let (reset_result, close_result, finish_result, fallback_result) = tokio::join!(
-                run_menu_auto_reset(&pool, system_user),
-                run_session_auto_close(&pool, system_user, email_service.as_ref(), notification_secret.as_deref()),
-                run_session_auto_finish(&pool, system_user),
-                run_sms_fallback(&pool, system_user, sms_client.as_ref()),
+                run_menu_auto_reset(&pool),
+                run_session_auto_close(&pool, email_service.as_ref(), notification_secret.as_deref()),
+                run_session_auto_finish(&pool),
+                run_sms_fallback(&pool, sms_client.as_ref()),
             );
 
             if let Err(e) = reset_result {
@@ -309,7 +290,7 @@ struct ResetCandidate {
     timezone: String,
 }
 
-async fn run_menu_auto_reset(pool: &PgPool, system_user: Uuid) -> anyhow::Result<()> {
+async fn run_menu_auto_reset(pool: &PgPool) -> anyhow::Result<()> {
     // Find restaurants that have a menu_reset_time configured
     let candidates = sqlx::query_as!(
         ResetCandidate,
@@ -332,7 +313,7 @@ async fn run_menu_auto_reset(pool: &PgPool, system_user: Uuid) -> anyhow::Result
 
     for candidate in candidates {
         if let Err(e) =
-            process_menu_reset(pool, &candidate, now_utc, system_user).await
+            process_menu_reset(pool, &candidate, now_utc).await
         {
             error!(
                 "Scheduler: menu reset failed for restaurant {}: {e:#}",
@@ -348,7 +329,6 @@ async fn process_menu_reset(
     pool: &PgPool,
     candidate: &ResetCandidate,
     now_utc: chrono::DateTime<Utc>,
-    system_user: Uuid,
 ) -> anyhow::Result<()> {
     // Parse the timezone
     let tz: chrono_tz::Tz = candidate
@@ -392,7 +372,7 @@ async fn process_menu_reset(
         UPDATE menu_section_items
         SET is_available = false,
             updated_at = NOW(),
-            updated_by = $2
+            updated_by = NULL -- not a user: the scheduler (see scheduled_task_log)
         WHERE section_id IN (
             SELECT ms.id FROM menu_sections ms
             JOIN menus m ON ms.menu_id = m.id
@@ -402,7 +382,6 @@ async fn process_menu_reset(
         AND is_available = true
         "#,
         candidate.restaurant_id,
-        system_user,
     )
     .execute(pool)
     .await?;
@@ -448,7 +427,6 @@ struct CloseCandidate {
 
 async fn run_session_auto_close(
     pool: &PgPool,
-    system_user: Uuid,
     email_service: Option<&EmailService>,
     notification_secret: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -492,7 +470,7 @@ async fn run_session_auto_close(
     };
 
     for candidate in candidates {
-        if let Err(e) = close_session(pool, &candidate, system_user, email_service, notification_email.as_deref(), notification_secret).await {
+        if let Err(e) = close_session(pool, &candidate, email_service, notification_email.as_deref(), notification_secret).await {
             error!(
                 "Scheduler: auto-close failed for session {}: {e:#}",
                 candidate.session_id
@@ -506,29 +484,19 @@ async fn run_session_auto_close(
 async fn close_session(
     pool: &PgPool,
     candidate: &CloseCandidate,
-    system_user: Uuid,
     email_service: Option<&EmailService>,
     notification_email: Option<&str>,
     notification_secret: Option<&str>,
 ) -> anyhow::Result<()> {
-    let result = sqlx::query!(
-        r#"
-        UPDATE order_sessions
-        SET status = $1,
-            updated_at = NOW(),
-            updated_by = $3
-        WHERE id = $2
-          AND status = $4
-        "#,
-        OrderSessionStatus::Closed.as_i16(),
-        candidate.session_id,
-        system_user,
-        OrderSessionStatus::Open.as_i16(),
-    )
-    .execute(pool)
-    .await?;
-
-    if result.rows_affected() == 0 {
+    let closed = OrderRepository::new(pool.clone())
+        .set_session_status(
+            candidate.session_id,
+            &[OrderSessionStatus::Open],
+            OrderSessionStatus::Closed,
+            Actor::Scheduler,
+        )
+        .await?;
+    if closed.is_none() {
         return Ok(());
     }
 
@@ -603,7 +571,6 @@ async fn next_fallback_due(pool: &PgPool) -> anyhow::Result<Option<chrono::DateT
 /// `FALLBACK_MAX_ATTEMPTS` times.
 pub(crate) async fn run_sms_fallback(
     pool: &PgPool,
-    system_user: Uuid,
     sms_client: Option<&OvhSmsClient>,
 ) -> anyhow::Result<()> {
     let overdue = sqlx::query!(
@@ -713,22 +680,14 @@ pub(crate) async fn run_sms_fallback(
                 }
 
                 // Transition Closed or Requested → SmsSent
-                sqlx::query!(
-                    r#"
-                    UPDATE order_sessions
-                    SET status     = $1,
-                        updated_at = NOW(),
-                        updated_by = $2
-                    WHERE id = $3
-                      AND status = ANY($4)
-                    "#,
-                    OrderSessionStatus::SmsSent.as_i16(),
-                    system_user,
-                    row.session_id,
-                    &[OrderSessionStatus::Closed.as_i16(), OrderSessionStatus::Requested.as_i16()],
-                )
-                .execute(pool)
-                .await?;
+                OrderRepository::new(pool.clone())
+                    .set_session_status(
+                        row.session_id,
+                        &[OrderSessionStatus::Closed, OrderSessionStatus::Requested],
+                        OrderSessionStatus::SmsSent,
+                        Actor::Scheduler,
+                    )
+                    .await?;
                 info!("Scheduler: OVH fallback SMS sent for session {}", row.session_id);
             }
             Err(e) => {
@@ -795,10 +754,10 @@ async fn finish_candidates(pool: &PgPool) -> anyhow::Result<Vec<FinishCandidate>
 }
 
 /// Auto-finish Confirmed sessions at the end of their pickup day.
-async fn run_session_auto_finish(pool: &PgPool, system_user: Uuid) -> anyhow::Result<()> {
+async fn run_session_auto_finish(pool: &PgPool) -> anyhow::Result<()> {
     let now = Utc::now();
     for candidate in finish_candidates(pool).await? {
-        if candidate.finish_at <= now && finish_session(pool, &candidate, system_user).await? {
+        if candidate.finish_at <= now && finish_session(pool, &candidate).await? {
             info!("Scheduler: auto-finished session {} at the end of the day", candidate.session_id);
         }
     }
@@ -807,30 +766,17 @@ async fn run_session_auto_finish(pool: &PgPool, system_user: Uuid) -> anyhow::Re
 
 /// Finish a session, unless its status or pickup time changed since it was
 /// read. Returns whether it was finished.
-async fn finish_session(
-    pool: &PgPool,
-    candidate: &FinishCandidate,
-    system_user: Uuid,
-) -> anyhow::Result<bool> {
-    let result = sqlx::query!(
-        r#"
-        UPDATE order_sessions
-        SET status     = $1,
-            updated_at = NOW(),
-            updated_by = $2
-        WHERE id = $3
-          AND status = $4
-          AND COALESCE(pickup_time, end_date) = $5
-        "#,
-        OrderSessionStatus::Finished.as_i16(),
-        system_user,
-        candidate.session_id,
-        OrderSessionStatus::Confirmed.as_i16(),
-        candidate.day_of,
-    )
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
+async fn finish_session(pool: &PgPool, candidate: &FinishCandidate) -> anyhow::Result<bool> {
+    let finished = OrderRepository::new(pool.clone())
+        .set_session_status_for_day(
+            candidate.session_id,
+            &[OrderSessionStatus::Confirmed],
+            OrderSessionStatus::Finished,
+            Actor::Scheduler,
+            Some(candidate.day_of),
+        )
+        .await?;
+    Ok(finished.is_some())
 }
 
 #[cfg(test)]

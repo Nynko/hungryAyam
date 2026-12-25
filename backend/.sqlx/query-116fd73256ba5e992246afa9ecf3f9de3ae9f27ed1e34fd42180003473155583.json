@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                id,\n                max_menu_nesting_depth,\n                access_hash as \"access_hash: HashedPassword\",\n                editor_email_domain,\n                notification_email,\n                created_at,\n                updated_at\n            FROM app_settings\n            WHERE id = 1\n            ",
+  "query": "\n            INSERT INTO app_settings (id, access_hash)\n            VALUES (1, $1)\n            RETURNING\n                id,\n                max_menu_nesting_depth,\n                access_hash as \"access_hash: HashedPassword\",\n                notification_email,\n                created_at,\n                updated_at\n            ",
   "describe": {
     "columns": [
       {
@@ -20,37 +20,33 @@
       },
       {
         "ordinal": 3,
-        "name": "editor_email_domain",
-        "type_info": "Varchar"
-      },
-      {
-        "ordinal": 4,
         "name": "notification_email",
         "type_info": "Text"
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "updated_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text"
+      ]
     },
     "nullable": [
       false,
       false,
       false,
       true,
-      true,
       false,
       false
     ]
   },
-  "hash": "ef918d0ace5b6b48464f6bca595740050160721db54dfee515c75108289cd250"
+  "hash": "116fd73256ba5e992246afa9ecf3f9de3ae9f27ed1e34fd42180003473155583"
 }

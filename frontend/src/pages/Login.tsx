@@ -1,4 +1,4 @@
-import { Show, createSignal, onMount } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import {
   isAuthenticated,
   isGuest,
@@ -8,13 +8,10 @@ import {
   currentUser,
   logout,
   changeName,
-  toggleEditor,
   authLoading,
   authError,
   clearAuthError,
 } from "@/stores/authStore";
-import type { EditorEligibilityResponse } from "@bindings/EditorEligibilityResponse";
-import type { ApiResponse } from "@bindings/ApiResponse";
 import AuthPanel from "@/components/AuthPanel";
 import { useNavigate } from "@solidjs/router";
 
@@ -53,27 +50,6 @@ export default function Login() {
     if (!email) return null;
     const at = email.indexOf("@");
     return at > 0 ? email.substring(0, at) : null;
-  };
-
-  // ── Editor eligibility ──────────────────────────────────────────
-  const [editorEligible, setEditorEligible] = createSignal(false);
-
-  onMount(async () => {
-    if (!isPasswordUser() || isAdmin()) return;
-    try {
-      const res = await fetch("/api/auth/editor-eligibility");
-      if (!res.ok) return;
-      const json: ApiResponse<EditorEligibilityResponse> = await res.json();
-      if (json.success && json.data) {
-        setEditorEligible(json.data.eligible);
-      }
-    } catch {
-      // silently ignore
-    }
-  });
-
-  const handleToggleEditor = async () => {
-    await toggleEditor();
   };
 
   return (
@@ -179,37 +155,6 @@ export default function Login() {
                   </Show>
 
                   <hr />
-
-                  {/* ── Editor toggle ───────────────────────────── */}
-                  <Show when={editorEligible() && !isAdmin()}>
-                    <div class="field">
-                      <label class="label">Editor Mode</label>
-                      <div class="level">
-                        <div class="level-left">
-                          <p class="has-text-grey">
-                            <Show when={isEditor()} fallback="You are currently a regular user.">
-                              You have editor privileges.
-                            </Show>
-                          </p>
-                        </div>
-                        <div class="level-right">
-                          <button
-                            class="button is-small"
-                            classList={{
-                              "is-warning": !isEditor(),
-                              "is-light": isEditor(),
-                              "is-loading": authLoading(),
-                            }}
-                            onClick={handleToggleEditor}
-                            disabled={authLoading()}
-                          >
-                            {isEditor() ? "Step down" : "Become Editor"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                    <hr />
-                  </Show>
 
                   {/* ── Actions ─────────────────────────────────── */}
                   <div class="buttons is-centered">

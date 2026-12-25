@@ -545,14 +545,14 @@ async fn test_update_user_requires_auth(pool: PgPool) {
         "name": "NewName"
     });
 
-    // POST /api/update-user requires AuthUser — without auth, should get 401
+    // POST /api/update-user is admin only — without auth, should get 401
     let (status, _body) = post(&router, "/api/update-user", update_payload).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[sqlx::test]
 async fn test_update_user_name(pool: PgPool) {
-    // POST /api/update-user requires AuthUser
+    // POST /api/update-user is admin only
     let (_admin_id, admin_token) = seed_with_admin(&pool).await;
     let router = app(pool);
 
@@ -567,6 +567,32 @@ async fn test_update_user_name(pool: PgPool) {
     let (status, body) = post_auth(&router, "/api/update-user", update_payload, &admin_token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["name"], "NewName");
+}
+
+#[sqlx::test]
+async fn test_update_user_forbidden_for_non_admin(pool: PgPool) {
+    // A logged-in user must not rename or re-email anyone, themselves included
+    // (their own name goes through PUT /api/auth/profile/name).
+    let (admin_id, _admin_token) = seed_with_admin(&pool).await;
+    let router = app(pool);
+    let (guest, guest_token) = create_guest_via_auth(&router, "Mallory").await;
+
+    for target in [admin_id.to_string(), guest["id"].as_str().unwrap().to_string()] {
+        let payload = json!({ "id": target, "email": "mallory@example.com" });
+        let (status, _body) = post_auth(&router, "/api/update-user", payload, &guest_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[sqlx::test]
+async fn test_editor_self_service_removed(pool: PgPool) {
+    // Editor is granted by an admin only: the self-service toggle is gone.
+    seed(&pool).await;
+    let router = app(pool);
+    let (_guest, guest_token) = create_guest_via_auth(&router, "Mallory").await;
+
+    let (status, _body) = post_auth(&router, "/api/auth/toggle-editor", json!({}), &guest_token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[sqlx::test]

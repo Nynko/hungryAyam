@@ -21,6 +21,7 @@ mod order_session_tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
     use sqlx::PgPool;
+    use crate::types::actor::Actor;
     use std::sync::{atomic::AtomicBool, Arc};
     use tokio::sync::Notify;
     use tower::ServiceExt;
@@ -433,9 +434,74 @@ mod order_session_tests {
 
         // Cancelled between the check (Confirmed) and the write (Finished)
         sqlx::query("UPDATE order_sessions SET status = 2").execute(&pool).await.unwrap();
-        let result = repo.set_session_status(sid, &[S::Confirmed], S::Finished, user_id).await.unwrap();
+        let result = repo.set_session_status(sid, &[S::Confirmed], S::Finished, Actor::User(user_id)).await.unwrap();
         assert!(result.is_none());
         assert_eq!(repo.get_session_by_id(sid).await.unwrap().unwrap().status, S::Cancelled);
+    }
+
+    /// `(status, actor, user_id)` of each recorded status change, oldest first.
+    async fn status_changes(pool: &PgPool, sid: &str) -> Vec<(i16, String, Option<Uuid>)> {
+        sqlx::query_as(
+            "SELECT status, actor, user_id FROM order_session_status_changes \
+             WHERE session_id = $1::uuid ORDER BY created_at, id",
+        )
+        .bind(sid)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn status_changes_record_who_really_made_them(pool: PgPool) {
+        let (user_id, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let sid = new_session(&router, &token, rid).await;
+
+        // A logged-in user closes the session
+        let (status, _) = create(&router, &token, &format!("/api/order-sessions/{sid}/close"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A visitor with only the site password reopens it
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/order-sessions/{sid}/reopen"))
+            .header("cookie", format!("site_access={}", sha256_hex("test_access_code")))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        assert_eq!(
+            status_changes(&pool, &sid).await,
+            vec![
+                (0, "user".to_string(), Some(user_id)),
+                (1, "user".to_string(), Some(user_id)),
+                (0, "visitor".to_string(), None),
+            ]
+        );
+        // No stand-in user: the last change was not made by a user
+        let updated_by: Option<Uuid> = sqlx::query_scalar("SELECT updated_by FROM order_sessions WHERE id = $1::uuid")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(updated_by, None);
+    }
+
+    #[sqlx::test]
+    async fn refused_status_change_is_not_recorded(pool: PgPool) {
+        use crate::features::order::domain::order_session::OrderSessionStatus as S;
+        let (_, token, rid) = seed(&pool).await;
+        let router = app(pool.clone());
+        let sid = new_session(&router, &token, rid).await;
+        let repo = OrderRepository::new(pool.clone());
+
+        let result = repo
+            .set_session_status(sid.parse().unwrap(), &[S::Confirmed], S::Finished, Actor::Scheduler)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(status_changes(&pool, &sid).await.len(), 1); // creation only
     }
 
     /// The close transaction is held open while an order is being placed: the

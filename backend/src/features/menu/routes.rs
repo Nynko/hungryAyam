@@ -7,7 +7,7 @@ use axum::{
 use uuid::Uuid;
 
 use crate::{
-    auth::middleware::{AuthUser, EditorUser},
+    auth::middleware::EditorUser,
     errors::{api_errors::ApiError, json_extractor::ApiJson},
     features::menu::{
         domain::menu::Menu,
@@ -35,9 +35,9 @@ pub fn menu_routes() -> Router<AppState> {
 
 // ==================== MENU HANDLERS ====================
 
-/// Create a new menu with sections and items (requires authenticated user)
+/// Create a new menu with sections and items (requires editor user)
 pub async fn create_menu(
-    AuthUser(user): AuthUser,
+    EditorUser(user): EditorUser,
     State(app_state): State<AppState>,
     ApiJson(request): ApiJson<CreateMenuRequest>,
 ) -> Result<(StatusCode, ApiJson<ApiResponse<Menu>>), ApiError> {
@@ -82,9 +82,9 @@ pub async fn list_active_menus_for_restaurant(
     Ok(ApiJson(ApiResponse::success(menus)))
 }
 
-/// Update a menu with actions (requires authenticated user)
+/// Update a menu with actions (requires editor user)
 pub async fn update_menu(
-    AuthUser(user): AuthUser,
+    EditorUser(user): EditorUser,
     State(app_state): State<AppState>,
     ApiJson(request): ApiJson<UpdateMenuActionsRequest>,
 ) -> Result<ApiJson<ApiResponse<Menu>>, ApiError> {

@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -16,7 +17,7 @@ use crate::{
         },
         dto::{OrderSummary, UpdateOrderSessionRequest, UpdateOrderSettingsRequest},
     },
-    types::price::PriceCents,
+    types::{actor::Actor, price::PriceCents},
 };
 
 // SendingMethod must be in scope for sqlx::query_as! macro expansion
@@ -41,6 +42,7 @@ impl OrderRepository {
         user_id: Uuid,
     ) -> Result<OrderSession> {
         let status = OrderSessionStatus::Open;
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as!(
             OrderSessionRow,
             r#"
@@ -68,10 +70,34 @@ impl OrderRepository {
             user_id,
             user_id,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        Self::record_status_change(&mut tx, row.id, status, Actor::User(user_id)).await?;
+        tx.commit().await?;
 
         Ok(self.session_row_to_domain(row, vec![]))
+    }
+
+    /// Add a status change to the session's audit trail.
+    async fn record_status_change(
+        conn: &mut PgConnection,
+        session_id: Uuid,
+        status: OrderSessionStatus,
+        actor: Actor,
+    ) -> Result<()> {
+        sqlx::query!(
+            r#"
+            INSERT INTO order_session_status_changes (session_id, status, actor, user_id)
+            VALUES ($1, $2, $3, $4)
+            "#,
+            session_id,
+            status.as_i16(),
+            actor.kind(),
+            actor.user_id(),
+        )
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 
     /// Availability rules attached to the given items (items without a rule
@@ -190,6 +216,7 @@ impl OrderRepository {
         )
         .fetch_one(&mut *tx)
         .await?;
+        Self::record_status_change(&mut tx, row.id, OrderSessionStatus::Open, Actor::User(user_id)).await?;
         tx.commit().await?;
 
         Ok(SessionJoin::Created(self.session_row_to_domain(row, vec![])))
@@ -541,16 +568,33 @@ impl OrderRepository {
     }
 
     /// Transition a session to a new status if its current status is one of
-    /// `from`. Returns the updated session, or `None` if the status no longer
-    /// allows it (so only one of several concurrent transitions can win).
+    /// `from`, and record the change with its actor in the audit trail.
+    /// Returns the updated session, or `None` if the status no longer allows
+    /// it (so only one of several concurrent transitions can win).
+    ///
+    /// This is the only place where a session's status changes.
     pub async fn set_session_status(
         &self,
         session_id: Uuid,
         from: &[OrderSessionStatus],
         new_status: OrderSessionStatus,
-        user_id: Uuid,
+        actor: Actor,
+    ) -> Result<Option<OrderSession>> {
+        self.set_session_status_for_day(session_id, from, new_status, actor, None).await
+    }
+
+    /// Like [`Self::set_session_status`], and with `day_of`, only if the
+    /// session's pickup time (or closing time if none) is still `day_of`.
+    pub async fn set_session_status_for_day(
+        &self,
+        session_id: Uuid,
+        from: &[OrderSessionStatus],
+        new_status: OrderSessionStatus,
+        actor: Actor,
+        day_of: Option<DateTime<Utc>>,
     ) -> Result<Option<OrderSession>> {
         let from: Vec<i16> = from.iter().map(|s| s.as_i16()).collect();
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as!(
             OrderSessionRow,
             r#"
@@ -560,6 +604,7 @@ impl OrderRepository {
                 updated_by = $3
             WHERE id = $2
               AND status = ANY($4)
+              AND ($5::timestamptz IS NULL OR COALESCE(pickup_time, end_date) = $5)
             RETURNING
                 id,
                 restaurant_id,
@@ -575,11 +620,16 @@ impl OrderRepository {
             "#,
             new_status.as_i16(),
             session_id,
-            user_id,
+            actor.user_id(),
             &from,
+            day_of,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if row.is_some() {
+            Self::record_status_change(&mut tx, session_id, new_status, actor).await?;
+        }
+        tx.commit().await?;
 
         Ok(row.map(|r| self.session_row_to_domain(r, vec![])))
     }

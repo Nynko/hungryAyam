@@ -224,52 +224,6 @@ impl AuthService {
             .await
     }
 
-    /// Toggle the current user between `User` and `Editor` roles.
-    ///
-    /// Only password users whose email domain matches `editor_email_domain`
-    /// are eligible. Admins cannot toggle (they stay Admin).
-    /// If `editor_email_domain` is `"*"`, any email domain is accepted.
-    pub async fn toggle_editor(
-        &self,
-        user_id: Uuid,
-        editor_email_domain: &str,
-    ) -> Result<User> {
-        let user = self
-            .user_repository
-            .get_by_id(user_id)
-            .await?
-            .ok_or_else(|| anyhow!("User not found"))?;
-
-        if user.auth_method != AuthMethod::Password {
-            return Err(anyhow!("Only registered users can toggle editor role"));
-        }
-
-        let email = user
-            .email
-            .as_ref()
-            .ok_or_else(|| anyhow!("User has no email"))?;
-
-        // Compare domains (case-insensitive). "*" acts as a wildcard (any domain allowed).
-        if editor_email_domain != "*" {
-            let user_domain = email.as_ref().domain();
-            if !user_domain.eq_ignore_ascii_case(editor_email_domain) {
-                return Err(anyhow!("Your email domain is not eligible for editor access"));
-            }
-        }
-
-        let new_role = match user.role.as_ref() {
-            Some(UserRole::User) => UserRole::Editor,
-            Some(UserRole::Editor) => UserRole::User,
-            Some(UserRole::Admin) => return Err(anyhow!("Admin users cannot toggle editor role")),
-            None => return Err(anyhow!("User has no role")),
-        };
-
-        self.user_repository
-            .update_role(user_id, new_role)
-            .await?
-            .ok_or_else(|| anyhow!("User not found during role toggle"))
-    }
-
     /// Change the current user's display name.
     ///
     /// Returns an error if the name is already taken by another user.

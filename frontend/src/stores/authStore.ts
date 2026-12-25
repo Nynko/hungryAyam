@@ -319,37 +319,6 @@ async function selfRegister(
   }
 }
 
-// ── Self-service: toggle editor ──────────────────────────────────
-
-/**
- * Toggle between User and Editor role via `POST /api/auth/toggle-editor`.
- *
- * Updates the local user on success.
- */
-async function toggleEditor(): Promise<boolean> {
-  try {
-    setAuthLoading(true);
-    setAuthError(null);
-
-    const res = await fetch("/api/auth/toggle-editor", { method: "POST" });
-    const json: ApiResponse<User> = await res.json();
-
-    if (res.ok && json.success && json.data) {
-      setCurrentUser(json.data);
-      return true;
-    } else {
-      setAuthError(json.error ?? "Failed to toggle editor role.");
-      return false;
-    }
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    setAuthError(msg);
-    return false;
-  } finally {
-    setAuthLoading(false);
-  }
-}
-
 // ── Self-service: change name ────────────────────────────────────
 
 /**
@@ -419,7 +388,6 @@ export {
   login,
   logout,
   selfRegister,
-  toggleEditor,
   changeName,
   clearAuthError,
 };

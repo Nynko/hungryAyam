@@ -5,8 +5,7 @@ use ts_rs::TS;
 
 use crate::{
     state::AppState,
-    features::order::domain::order_session::OrderSessionStatus,
-    types::response::ApiResponse,
+    types::{actor::Actor, response::ApiResponse},
 };
 
 use super::verify;
@@ -173,34 +172,15 @@ async fn confirm_sms(
         warn!("confirm-sms: failed to record chat message: {e}");
     }
 
-    // Transition Closed or Requested → SmsSent
-    let system_user = sqlx::query_scalar!(
-        "SELECT id FROM users ORDER BY created_at ASC LIMIT 1"
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some(uid) = system_user {
-        // Accept both Closed (auto-close path) and Requested (manual Send Request path)
-        let _ = sqlx::query!(
-            r#"
-            UPDATE order_sessions
-            SET status     = $1,
-                updated_at = NOW(),
-                updated_by = $2
-            WHERE id = $3
-              AND status = ANY($4)
-            "#,
-            OrderSessionStatus::SmsSent.as_i16(),
-            uid,
-            event.session_id,
-            &[OrderSessionStatus::Closed.as_i16(), OrderSessionStatus::Requested.as_i16()],
-        )
-        .execute(&state.db)
-        .await;
-        state.scheduler_notify.notify_one();
+    // Transition Closed or Requested → SmsSent. A session already moved on
+    // (manually, or by the OVH fallback) is left as it is.
+    match state
+        .order_service
+        .mark_sms_sent(event.session_id, Actor::Shortcut)
+        .await
+    {
+        Ok(_) => state.scheduler_notify.notify_one(),
+        Err(e) => info!("confirm-sms: session {} not moved to SmsSent: {e}", event.session_id),
     }
 
     info!("confirm-sms: SMS confirmed, session {} → SmsSent", event.session_id);

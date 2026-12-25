@@ -123,7 +123,7 @@ Only an admin grants the Editor (or Admin) role, from the Admin page. Only passw
 
 ### Audit trail
 
-Every status change of an order session is recorded in `order_session_status_changes` with who made it: a user, a visitor who only passed the site password, the scheduler, or the iPhone Shortcut. `updated_by` columns hold a real user, or `NULL` when the change was not made by one.
+Changing a session's status requires a logged-in user (a guest name is enough). Every status change is recorded in `order_session_status_changes` with who made it: that user, the scheduler, or the iPhone Shortcut. `updated_by` columns hold a real user, or `NULL` when the change was not made by one.
 
 ---
 

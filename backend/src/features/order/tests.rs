@@ -461,7 +461,7 @@ mod order_session_tests {
         let (status, _) = create(&router, &token, &format!("/api/order-sessions/{sid}/close"), json!({})).await;
         assert_eq!(status, StatusCode::OK);
 
-        // A visitor with only the site password reopens it
+        // A visitor with only the site password, no name, is refused
         let req = Request::builder()
             .method(Method::POST)
             .uri(format!("/api/order-sessions/{sid}/reopen"))
@@ -469,23 +469,30 @@ mod order_session_tests {
             .body(Body::empty())
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // A guest who only gave a name can reopen it
+        let (status, guest) = create(&router, &token, "/api/auth/guest", json!({ "name": "Alice" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{guest}");
+        let guest_id: Uuid = guest["data"]["user"]["id"].as_str().unwrap().parse().unwrap();
+        let guest_token = guest["data"]["token"].as_str().unwrap();
+        let (status, _) = create(&router, guest_token, &format!("/api/order-sessions/{sid}/reopen"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
 
         assert_eq!(
             status_changes(&pool, &sid).await,
             vec![
                 (0, "user".to_string(), Some(user_id)),
                 (1, "user".to_string(), Some(user_id)),
-                (0, "visitor".to_string(), None),
+                (0, "user".to_string(), Some(guest_id)),
             ]
         );
-        // No stand-in user: the last change was not made by a user
         let updated_by: Option<Uuid> = sqlx::query_scalar("SELECT updated_by FROM order_sessions WHERE id = $1::uuid")
             .bind(&sid)
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(updated_by, None);
+        assert_eq!(updated_by, Some(guest_id));
     }
 
     #[sqlx::test]

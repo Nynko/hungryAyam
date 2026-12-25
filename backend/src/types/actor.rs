@@ -7,8 +7,6 @@ use uuid::Uuid;
 pub enum Actor {
     /// A logged-in user (guest or password account).
     User(Uuid),
-    /// Someone who passed the site password but has no user session.
-    Visitor,
     /// The background scheduler (auto-close, auto-finish, SMS fallback…).
     Scheduler,
     /// The iPhone Shortcut, through a signed notification request.
@@ -20,7 +18,6 @@ impl Actor {
     pub fn kind(&self) -> &'static str {
         match self {
             Actor::User(_) => "user",
-            Actor::Visitor => "visitor",
             Actor::Scheduler => "scheduler",
             Actor::Shortcut => "shortcut",
         }

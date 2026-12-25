@@ -169,25 +169,18 @@ pub async fn delete_session(
     }
 }
 
-/// Who is making a session transition, for the audit trail: the logged-in
-/// user, or a visitor who only passed the site password.
-fn actor_of(auth: Option<AuthUser>) -> Actor {
-    match auth {
-        Some(AuthUser(user)) => Actor::User(user.id),
-        None => Actor::Visitor,
-    }
-}
-
 /// Cancel an order session
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn cancel_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .cancel_session(id, actor_of(auth))
+        .cancel_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -196,15 +189,17 @@ pub async fn cancel_session(
 }
 
 /// Close an order session — stop accepting new orders
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn close_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .close_session(id, actor_of(auth))
+        .close_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -256,15 +251,17 @@ pub async fn set_items_paid(
 /// Send an order request to the restaurant — transitions Closed → Requested
 /// and sends the notification email (HMAC-signed) so the iPhone Shortcut
 /// can forward it as an SMS.
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn request_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .request_session(id, actor_of(auth))
+        .request_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
 
@@ -316,15 +313,17 @@ pub async fn request_session(
 }
 
 /// Manually mark a session as SMS-sent — transitions Closed/Requested → SmsSent
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn mark_sms_sent_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .mark_sms_sent(id, actor_of(auth))
+        .mark_sms_sent(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -333,15 +332,17 @@ pub async fn mark_sms_sent_session(
 }
 
 /// Confirm the restaurant will fulfil the order — transitions Closed/Requested → Confirmed
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn confirm_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .confirm_session(id, actor_of(auth))
+        .confirm_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -350,15 +351,17 @@ pub async fn confirm_session(
 }
 
 /// Mark a session as finished — transitions Confirmed → Finished
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn finish_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .finish_session(id, actor_of(auth))
+        .finish_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {
@@ -367,15 +370,17 @@ pub async fn finish_session(
 }
 
 /// Reopen a closed session — resume accepting orders
+///
+/// Requires a logged-in user (a guest name is enough): the change is recorded
+/// in the audit trail under that user.
 pub async fn reopen_session(
-    _site: SiteAccess,
-    auth: Option<AuthUser>,
+    AuthUser(user): AuthUser,
     State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<ApiJson<ApiResponse<OrderSessionStatusResponse>>, ApiError> {
     let session = app_state
         .order_service
-        .reopen_session(id, actor_of(auth))
+        .reopen_session(id, Actor::User(user.id))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(ApiJson(ApiResponse::success(OrderSessionStatusResponse {

@@ -31,16 +31,17 @@ while deleting a menu required Editor. Decision: Editor only. Done.
 
 ### 3. Session transitions are attributed to the wrong person — Fixed
 
-Anyone past the site password can cancel, close, request, confirm, finish or
-reopen a session, even without a user session. That part is accepted. But
+Anyone past the site password could cancel, close, request, confirm, finish or
+reopen a session, even without a user session. Decision: a guest name is
+required at least, so each change has an author (done). Also,
 `resolve_user_id` (order routes) and the scheduler's `resolve_system_user`
 recorded the oldest user in the database (usually the first admin) as
 `updated_by`, so the audit trail blamed the wrong person.
 
 Decision: record who really made each change. Done: every status change goes
 through `OrderRepository::set_session_status`, which records it in
-`order_session_status_changes` with its actor (`user`, `visitor`, `scheduler`
-or `shortcut`). `updated_by` is now nullable and holds a real user or `NULL`;
+`order_session_status_changes` with its actor (`user`, `scheduler` or
+`shortcut`). `updated_by` is now nullable and holds a real user or `NULL`;
 the stand-in user is gone, including from the scheduler's menu reset.
 Changes made before the migration cannot be corrected: only session creation
 was copied into the new table.

@@ -152,8 +152,8 @@ pub struct OrderSession {
     pub created_by: Uuid,
     #[derived_domain_ignore]
     pub updated_at: DateTime<Utc>,
-    /// `None` when the last change was not made by a user (visitor,
-    /// scheduler, iPhone Shortcut): see the status audit trail.
+    /// `None` when the last change was not made by a user (scheduler,
+    /// iPhone Shortcut): see the status audit trail.
     #[derived_domain_ignore]
     pub updated_by: Option<Uuid>,
 
